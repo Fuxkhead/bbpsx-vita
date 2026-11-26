@@ -967,6 +967,9 @@ def main():
         for nm_, x_, y_, z_ in lamps: f.write(struct.pack("<3f", x_, y_, z_))
         f.write(struct.pack("<I", len(lamp_tex)))
         for w_, h_, raw_ in lamp_tex: f.write(struct.pack("<HH", w_, h_)); f.write(raw_)
+        # obj_editor: each instance's collision triangles (first, count), so a moved / copied / deleted object's collision goes with it
+        f.write(b"ICR1"); f.write(struct.pack("<I", len(instances)))
+        for _ii in range(len(instances)): f.write(struct.pack("<II", *inst_col.get(_ii, (0, 0))))
     for nm_, x_, y_, z_, sc_, kd_ in fires: print(f"  fire {nm_}: ({x_:.2f},{y_:.2f},{z_:.2f}) scale {sc_:g} kind {kd_}")
     for nm_, x_, y_, z_ in lamps: print(f"  lantern {nm_}: ({x_:.2f},{y_:.2f},{z_:.2f})")
     for nm_, cx_, cy_, hx_, hy_, zb_, zt_, sx_, sy_, parts_ in elevators: print(f"  elevator {nm_}: centre ({cx_:.2f},{cy_:.2f}) half-size ({hx_:.2f},{hy_:.2f}) floor {zb_:.2f} -> {zt_:.2f}, switch ({sx_:.2f},{sy_:.2f}), {len(parts_)} parts")

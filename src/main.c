@@ -133,6 +133,16 @@ static Drawable *draws;
 static Instance *insts;
 static uint32_t nTex, nGeom, nDraw, nInst; static char (*texNm)[56];      // texNm: each texture's lower-case name (texture_editor)
 static ColWorld world;
+/* obj_editor: map objects moved, turned, copied or deleted in the game (objedit_<map>.txt, or baked in as OBJ_DEF), and each instance's
+   collision triangles (ICR1 in the interact file); enemy_placer: creatures added to a map (enemies_<map>.txt, or ENM_DEF) */
+typedef struct { char k; int inst, src; float o[3], p[3], yaw, cp[3], cyaw; uint32_t cs, cc; float *bk; } ObjEd;      /* k: 'M' moved, 'C' a copy, 'D' deleted, 'X' a copy taken back; o = where the map first put the object (how it is found again); p, yaw = where it is now and its turn from the map's own; cp, cyaw = where its collision is */
+#define OE_MAX 256
+static ObjEd g_oe[OE_MAX]; static int g_noe, g_oe_on, g_oe_sel = -1, g_oe_mode, g_oe_applied, g_oe_lastdel = -1; static char g_oe_txt[220];
+static uint32_t *g_icr, g_nicr;                        /* per map instance: first collision triangle, how many */
+static Instance *g_inst0; static uint32_t g_ninst0;    /* the instances as the map placed them */
+typedef struct { int type; float x, y, z, yaw; } EnPl;
+#define EP_MAX 48
+static EnPl g_ep[EP_MAX]; static int g_nep, g_ep_on, g_ep_sel = -1, g_ep_kind, g_ep_base = -1; static char g_ep_map[48];
 static float spawnX, spawnY, spawnZ;     // PlayerStart capsule centre
 
 static uint8_t *buf;
@@ -228,6 +238,37 @@ static uint8_t *lvl_alloc(long sz) {
     return malloc(sz);
 }
 static void lvl_free(uint8_t *p) { if (p && p != g_lvl_pool) free(p); }
+static int fopen_exists(const char *p);
+static uint32_t *g_lt_off; static uint16_t *g_lt_w, *g_lt_h; static uint32_t g_lt_n;      /* sick_table: where each texture's pixels sit in the level file while it is being read */
+static void tbl_capture(const char *path) {      /* sick_table: while a sickroom loads, its table (the one under the other sickroom's note, the same table in the starting sickroom, or one with "table" / "desk" in its texture name) is written to cache_table.bin on the card, made on the Vita from the level file already there, so the chapel can show the same table */
+    int s2 = strstr(path, "sickroom2") != NULL; if (!s2 && fopen_exists("ux0:data/bbpsx/cache_table.bin")) return;      /* (the other sickroom's own table is preferred and always rewritten) */
+    int best = -1; float bA = 1e9f, bb[6] = { 0 };
+    for (uint32_t i = 0; i < nInst; i++) { const Drawable *d = &draws[insts[i].draw]; const float *m = insts[i].m; if (d->nparts < 1 || d->nparts > 8) continue;
+        float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f }; int named = 0, nvt = 0, okp = 1;
+        for (uint16_t p = 0; p < d->nparts; p++) { const Part *pt = &d->parts[p]; if (pt->geom >= nGeom) { okp = 0; break; } const Geom *g = &geoms[pt->geom]; if (!g->cv || !g->ci) { okp = 0; break; } nvt += (int)g->nv;
+            if (pt->tex < nTex && texNm && (strstr(texNm[pt->tex], "table") || strstr(texNm[pt->tex], "desk"))) named = 1;
+            for (int c = 0; c < 8; c++) { float q[3] = { (c & 1) ? g->mx[0] : g->mn[0], (c & 2) ? g->mx[1] : g->mn[1], (c & 4) ? g->mx[2] : g->mn[2] };
+                for (int k = 0; k < 3; k++) { float w = m[k] * q[0] + m[4 + k] * q[1] + m[8 + k] * q[2] + m[12 + k]; if (w < mn[k]) mn[k] = w; if (w > mx[k]) mx[k] = w; } } }
+        if (!okp || nvt > 4000) continue;
+        float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+        if (dz < 0.5f || dz > 1.25f || dx < 0.35f || dy < 0.35f || dx > 2.6f || dy > 2.6f) continue;
+        float tx_ = -25.3f, ty_ = s2 ? 6.08f : -3.63f, mg_ = s2 ? 0.3f : 1.0f;      /* the other sickroom is the starting one mirrored (across y = 1.23, going by the two matching panels), so the same table stands at about -25.3 -3.6 there */
+        int under = (s2 || strstr(path, "firstfloorsickroom")) && tx_ > mn[0] - mg_ && tx_ < mx[0] + mg_ && ty_ > mn[1] - mg_ && ty_ < mx[1] + mg_;
+        if (!(under || named)) continue;
+        float A = dx * dy - (under ? 100.0f : 0.0f); if (A < bA) { bA = A; best = (int)i; bb[0] = mn[0]; bb[1] = mn[1]; bb[2] = mn[2]; bb[3] = mx[0]; bb[4] = mx[1]; bb[5] = mx[2]; } }
+    if (best < 0) { maplog("sick table: no table found in %s%s", path, ""); return; }
+    const Drawable *d = &draws[insts[best].draw]; const float *m = insts[best].m; float cx = 0.5f * (bb[0] + bb[3]), cy = 0.5f * (bb[1] + bb[4]), cz = bb[2];
+    FILE *f = fopen("ux0:data/bbpsx/cache_table.bin", "wb"); if (!f) return;
+    uint16_t np = 0; for (uint16_t p = 0; p < d->nparts; p++) if (d->parts[p].tex < g_lt_n && d->parts[p].tex < nTex) np++;
+    fwrite("TBL1", 1, 4, f); fwrite(&np, 2, 1, f); { float e_[3] = { bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2] }; fwrite(e_, 4, 3, f); }
+    for (uint16_t p = 0; p < d->nparts; p++) { const Part *pt = &d->parts[p]; if (pt->tex >= g_lt_n || pt->tex >= nTex) continue; const Geom *g = &geoms[pt->geom];
+        uint16_t w = g_lt_w[pt->tex], h = g_lt_h[pt->tex]; fwrite(&w, 2, 1, f); fwrite(&h, 2, 1, f); fwrite(buf + g_lt_off[pt->tex], 4, (size_t)w * h, f);
+        uint32_t nv = g->nv, ni = g->nidx; fwrite(&nv, 4, 1, f); fwrite(&ni, 4, 1, f);
+        for (uint32_t v = 0; v < nv; v++) { const float *q = g->cv + (size_t)v * 5; float o[5]; for (int k = 0; k < 3; k++) o[k] = m[k] * q[0] + m[4 + k] * q[1] + m[8 + k] * q[2] + m[12 + k]; o[0] -= cx; o[1] -= cy; o[2] -= cz; o[3] = q[3]; o[4] = q[4]; fwrite(o, 4, 5, f); }
+        fwrite(g->ci, 2, ni, f); }
+    fclose(f);
+    { char t_[160]; snprintf(t_, sizeof t_, "sick table: instance %d, %d parts, %.2f x %.2f x %.2f m, saved to cache_table.bin", best, (int)np, bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]); maplog("%s%s", t_, ""); }
+}
 static int load_level(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
@@ -258,6 +299,7 @@ static int load_level(const char *path) {
     texAff = calloc(nTex ? nTex : 1, sizeof(float));
     texHasA = calloc(nTex ? nTex : 1, 1); texNm = calloc(nTex ? nTex : 1, 56);
     glGenTextures(nTex, texs); texClampNow = calloc(nTex ? nTex : 1, 1);
+    free(g_lt_off); free(g_lt_w); free(g_lt_h); g_lt_n = nTex; g_lt_off = calloc(nTex ? nTex : 1, 4); g_lt_w = calloc(nTex ? nTex : 1, 2); g_lt_h = calloc(nTex ? nTex : 1, 2); if (!g_lt_off || !g_lt_w || !g_lt_h) g_lt_n = 0;      /* sick_table */
     for (uint32_t i = 0; i < nTex; i++) {
         if ((i & 31) == 31) { char t_[48]; snprintf(t_, sizeof t_, "texture %u", (unsigned)i); maplog("load: %s%s", t_, ""); }
         uint8_t nameLen = rd8();
@@ -270,6 +312,7 @@ static int load_level(const char *path) {
         }
         pos += nameLen;
         uint16_t w = rd16(), h = rd16();
+        if (i < g_lt_n) { g_lt_off[i] = (uint32_t)pos; g_lt_w[i] = w; g_lt_h[i] = h; }
         glBindTexture(GL_TEXTURE_2D, texs[i]);
         tex_upload(texs[i], w, h, buf + pos);
         for (size_t k = 3; k < (size_t)w * h * 4; k += 4) if (buf[pos + k] < 250) { texHasA[i] = 1; break; }
@@ -329,6 +372,9 @@ static int load_level(const char *path) {
         m[8] = r[2]; m[9] = r[6]; m[10] = r[10]; m[11] = 0;
         m[12] = r[3]; m[13] = r[7]; m[14] = r[11]; m[15] = 1;
     }
+    if (strstr(path, "sickroom") && !fopen_exists("ux0:data/bbpsx/no_sicktable.txt")) tbl_capture(path);      /* sick_table */
+    free(g_inst0); g_inst0 = malloc((nInst ? nInst : 1) * sizeof(Instance)); g_ninst0 = g_inst0 ? nInst : 0; if (g_inst0) memcpy(g_inst0, insts, nInst * sizeof(Instance));      /* obj_editor */
+    for (int k = 0; k < g_noe; k++) { free(g_oe[k].bk); g_oe[k].bk = NULL; } g_noe = 0; g_oe_sel = -1; g_oe_lastdel = -1; g_oe_applied = 0; free(g_icr); g_icr = NULL; g_nicr = 0;
     lvl_free(buf);
     return 1;
 }
@@ -692,6 +738,7 @@ static void inv_med_add(const char *w) {      // adds one to the stack you alrea
     if (w[0] == 'f') inv_add("FirePaper", "FIRE PAPER", 2, 1); else if (w[0] == 'l') inv_add("LightningPaper", "BOLT PAPER", 2, 1); else if (w[0] == 'p') inv_add("Pebble", "PEBBLE", 2, 1); else if (w[0] == 'm') inv_add("Molotov", "MOLOTOV COCKTAIL", 2, 1); else if (w[0] == 'k') inv_add("ThrowingKnife", "THROWING KNIFE", 2, 1);      // throwables
     else inv_add(w[0] == 'a' ? "Antidote" : "Sedative", w[0] == 'a' ? "ANTIDOTE" : "SEDATIVE", 2, 1);
 }
+static float g_lampoff_t = 0.0f;      /* fight_lamp: seconds left of the "lamp isn't functional" pop up */
 static char g_msg[72]; static float g_msg_t = 0.0f;               // a line of text low on the screen (door locked, item picked up ...)
 static int g_eil_dd = 0;      // eil_drunk: 0 calm, 1 you hit her in the Drydock and she is speaking, 2 the fight starts
 static int g_eil_state = 0, g_dlg_arena = 0; static float g_eil_taunt = 8.0f;      // eileen_boss: 0 friendly, 1 hostile in the arena, 2 killed; the open dialogue is the arena scene
@@ -700,7 +747,8 @@ static const char *g_dlg_spk[12]; static int g_arena_done = 0, g_arena_spawned =
 static float g_dlg_t; static int g_dlg_cont;      // dlg_cont: 1 while one voice clip runs across several pages (Gehrman's refusal): turning a page must not cut it
 static int g_dlg_snd[12];      // eileen_voice: the voice clip (sound slot, or -1) for each dialogue line
 static int g_dlg_open = 0, g_dlg_i = 0, g_dlg_n = 0, g_dlg_who = -1, g_eileen_met = 0, g_eileen_rep = 0;      // eileen_npc: the dialogue box (lines, which one is showing, which enemy slot is talking) and whether she has been met
-static const char *g_dlg[12]; static const char *g_dlg_name = "";
+static const char *g_dlg[12]; static const char *g_dlg_name = ""; static int g_gl_ask = -1, g_win_who = -1;      /* little_girl: the page of her talk where you choose to help or refuse (-1: none) */
+#define GL_ASK (g_gl_ask >= 0 && g_dlg_open && g_dlg_i == g_gl_ask && g_dlg_who < 0 && g_win_who == 1)
 static int g_pe_on, g_crt = 3, g_te_on; static char g_pe_txt[140], g_te_txt[240];      // panel_editor: on, and the line shown at the bottom while it is
 static void say(const char *s_) {
     static const char *const QUIET[] = { "BOUGHT ", "LEVEL ", "GAINED ", "BLOOD BULLETS +", "RECEIVED " };      // quiet_msgs: confirmations the HUD already shows (shops, level up, echoes); warnings, locks and key items still pop up
@@ -713,11 +761,18 @@ static int g_dbg_ty = 0;      // dbg_spawn: which creature the System menu DEBUG
 static int g_sys_sel = 0, g_sys_conf = 0, g_menu_quit = 0, g_menu_spawn = 0, g_menu_rest = 0, g_inv_use_vial = 0;
 static char g_quick[6][24]; static int g_quick_sel = 0, g_quick_ready = 0, g_quick_use = 0;
 static char g_stat_pos[64];      // status_coords: the player's x y z (m) under LOCATION
-static char g_stat_l[7][24], g_stat_v[7][40], g_sys_txt[34][32]; static int g_menu_snap = 0, g_menu_ps1 = 0;
+static char g_stat_l[7][24], g_stat_v[7][40], g_sys_txt[48][32]; static int g_menu_snap = 0, g_menu_ps1 = 0;
 #define INV_TABS 6      /* inv_categories: the bag is sorted under the game's own six category icons */
 #define INV_COLS 6
-#define SYS_N 17      // rows shown; SYS_MAP says which text slot / action each one is (vertex snap, left handed and the door tint rows were taken off the menu)
-static const int SYS_MAP[SYS_N] = { 0, 8, 16, 18, 19, 20, 32, 33, 21, 22, 23, 24, 27, 28, 29, 31, 17 };      /* (32 = the frame rate cap; the debug panel and map editor rows are off the menu) */      // the map editor (texture editor, row 30) is off the menu again; the other debug rows (free cam, panel editor, the Gehrman fight trigger) are off; their code is still there
+static int g_sys_pg = 0;      /* adv_display: 0 = the System menu, 1 = Advanced display settings (the display rows that were crowding the menu) */
+#define SYS_N0 11
+#define SYS_N1 14
+#define SYS_N2 7
+static const int SYS_MAP0[SYS_N0] = { 0, 36, 32, 20, 27, 28, 29, 23, 37, 31, 17 };      /* (the EDITORS page, row 42, is hidden: put 42 back before 17 and SYS_N0 to 12 to bring it back) */      /* RESUME, CRT STYLE, FPS CAP, 3D RESOLUTION, the three volumes, RIGHT STICK Y, ADVANCED DISPLAY, RESET GRAPHICS, EXIT */
+static const int SYS_MAP1[SYS_N1] = { 41, 8, 22, 16, 18, 38, 39, 40, 19, 21, 24, 34, 33, 31 };      /* BACK, FOG, FOG CLOSENESS, SCANLINES, CRT VIGNETTE, PHOSPHOR MASK, SCREEN FRAME, SIGNAL NOISE, LIGHTING, AMBIENT LIGHT, DARKNESS, AUTO RESOLUTION, MOTION BLUR, RESET GRAPHICS */
+static const int SYS_MAP2[SYS_N2] = { 41, 30, 15, 43, 44, 13, 14 };      /* editors_page: BACK, MAP (TEXTURE) EDITOR, PANEL EDITOR, OBJECT EDITOR, ENEMY PLACER, DOOR TINT, NEAREST DOOR TINT */
+#define SYS_N (g_sys_pg == 2 ? SYS_N2 : g_sys_pg ? SYS_N1 : SYS_N0)
+#define SYS_MAP (g_sys_pg == 2 ? SYS_MAP2 : g_sys_pg ? SYS_MAP1 : SYS_MAP0)
 static const char *INV_TAB_NAME[INV_TABS] = { "CONSUMABLES", "KEY ITEMS", "BLOOD STONES", "RIGHT HAND", "LEFT HAND", "ATTIRE" };
 static const char *INV_TAB_ICON[INV_TABS] = { "T_IconCateg_Cons", "T_IconCateg_Key", "T_IconCateg_BloodStones", "T_IconCateg_RWeap", "T_IconCateg_LWeap", "T_IconCateg_Attire" };      /* (in itemicons.bin: add_categ_icons.sh puts them there) */
 typedef struct { char key[24]; char label[28]; int cat, n, kind; } InvRow;           // kind 0 = an entry of g_inv, 1 = blood vials, 2 = quicksilver bullets (their counts live in the game loop), 3 = "empty the slot"
@@ -748,7 +803,7 @@ static WpnDef WPN[NWPN] = {
     { "BLUNDERBUSS", "BUSS", "A short scattergun that hits hard.\nCosts one bullet.", 1, 1.005f, 1, 1 },
     { "DOUBLE BARREL SHOTGUN", "SHOT", "Both barrels at once. Hits very hard.\nCosts two bullets.", 1, 2.6f, 1, 2 },
     { "FLAMESPRAYER", "FLAME", "Hold {L1} to spray fire.\nUses a bullet every few moments.", 1, 0.7f, 1, 1 },
-    { "TORCH", "TORCH", "A lit torch.\nNothing to fire. {L1} does nothing yet.", 1, 1.0f, 0, 0 },
+    { "TORCH", "TORCH", "A lit torch. Beasts fear its flame and keep\nback, seldom daring to strike.", 1, 1.0f, 0, 0 },
     { "THREADED CANE", "CANE", "A whip-like cane, quick and light.\nPress {SQUARE} to transform it.", 0, 0.9f, 0, 0 },
     { "TONITRUS", "TONI", "A sparking mace that hits hard.\n{SQUARE} charges it with lightning for 12 seconds.", 0, 1.3f, 0, 0 },
     { "", "", "", 0, 1.0f, 0, 0 },      /* 12: not a weapon (the cane's open form is drawn under this id) */
@@ -810,10 +865,28 @@ static int g_ng = 0, g_ng_wipe = 0, g_ng_conf = 0, g_ngp_go = 0;      // new gam
 static float ng_hpm(void) { return 1.0f + 0.5f * (g_ng > 8 ? 8 : g_ng); }      // enemy health (and echo reward) multiplier: +50% per cycle
 static int g_si_boss[3];      // bosses_needed: per save slot, how many of the four bosses that hunter has defeated (read by the title menu)
 static float ng_dmm(void) { return 1.0f + 0.5f * (g_ng > 8 ? 8 : g_ng); }      // damage enemies deal: +50% per cycle
-static void story_save(void) { char p_[96]; slot_file(p_, sizeof p_, "story", "txt", g_slot); FILE *f_ = fopen(p_, "w"); if (f_) { fprintf(f_, "%d\n", g_story); fclose(f_); } }
-static void story_load(void) { char p_[96]; slot_file(p_, sizeof p_, "story", "txt", g_slot); g_story = 0; FILE *f_ = fopen(p_, "r"); if (f_) { int v_; if (fscanf(f_, "%d", &v_) == 1) g_story = v_; fclose(f_); } }
-static int chapel_note_pos(float *x_, float *y_) { if (strcasecmp(cur_map, "oedonchapel") || !(g_story & 1) || (g_story & 2) || nLamps < 1) return 0; *x_ = lamps_[0].x; *y_ = lamps_[0].y + 1.8f; return 1; }      /* chapel_note: the note lies on the floor by the lantern once Gilbert is dead, until it is read */
-static int sick2_note_pos(float *x_, float *y_) { if (strcasecmp(cur_map, "ic_sickroom2") || (g_story & 32)) return 0; *x_ = -25.3f; *y_ = 6.08f; return 1; }      /* sick2_note: the glow on the table in the other sickroom, until its note is read */
+static void story_save(void) { char p_[96]; slot_file(p_, sizeof p_, "storyb", "txt", g_slot); FILE *f_ = fopen(p_, "w"); if (f_) { fprintf(f_, "%d\n", g_story); fclose(f_); }      /* story_backup: a copy is written first, so a crash while the main file is being rewritten (it is emptied when opened) cannot lose the story */
+    slot_file(p_, sizeof p_, "story", "txt", g_slot); f_ = fopen(p_, "w"); if (f_) { fprintf(f_, "%d\n", g_story); fclose(f_); } }
+static void story_load(void) { char p_[96]; slot_file(p_, sizeof p_, "story", "txt", g_slot); g_story = 0; int ok_ = 0; FILE *f_ = fopen(p_, "r"); if (f_) { int v_; if (fscanf(f_, "%d", &v_) == 1) { g_story = v_; ok_ = 1; } fclose(f_); }
+    if (!ok_) { slot_file(p_, sizeof p_, "storyb", "txt", g_slot); f_ = fopen(p_, "r"); if (f_) { int v_; if (fscanf(f_, "%d", &v_) == 1) { g_story = v_; ok_ = 1; } fclose(f_); } if (ok_) maplog("story: the story file was empty - the backup was used%s%s", "", ""); } }
+static float g_cn[3]; static char g_cn_map[40]; static int g_cn_nd = -1;      /* chapel_spot: where the chapel note's table stands (x, y, the way its long side runs) */
+static void chapel_spot(void) {      /* chapel_spot: chapel_note.txt ("x y yaw", set in game with L1 + R1 + O held for 2 s) wins; otherwise to the left of the north door (behind you on your left, facing the exit from the lantern), seen from inside the room, about 1 m in from the wall */
+    if (!strcmp(g_cn_map, cur_map) && g_cn_nd == nDoors) return; snprintf(g_cn_map, sizeof g_cn_map, "%s", cur_map); g_cn_nd = nDoors;
+    g_cn[0] = lamps_[0].x; g_cn[1] = lamps_[0].y + 1.8f; g_cn[2] = 0.0f;
+    { FILE *f = fopen("ux0:data/bbpsx/chapel_note.txt", "r"); if (f) { float a, b, c; int r = fscanf(f, "%f %f %f", &a, &b, &c); fclose(f); if (r == 3) { g_cn[0] = a; g_cn[1] = b; g_cn[2] = c; maplog("chapel note: placed from chapel_note.txt%s%s", "", ""); return; } } }
+    int best = -1; float bs = -1e9f;      /* north_door: standing at the lantern facing the exit (+x), the north door is behind you on your left: the door whose direction from the lantern is closest to (-1, +1) */
+    for (int i = 0; i < nDoors; i++) { char t_[100]; snprintf(t_, sizeof t_, "chapel door %d at %.2f %.2f facing %.2f %.2f", i, doors_[i].cx, doors_[i].cy, doors_[i].fx, doors_[i].fy); maplog("%s%s", t_, "");
+        float dx = doors_[i].cx - lamps_[0].x, dy = doors_[i].cy - lamps_[0].y, dl = sqrtf(dx * dx + dy * dy); if (dl < 0.5f) continue; float sc = (-dx + dy) / (dl * 1.41421f); if (sc > bs) { bs = sc; best = i; } }
+    if (best < 0) return;
+    float fx = doors_[best].cx - lamps_[0].x, fy = doors_[best].cy - lamps_[0].y, fl = sqrtf(fx * fx + fy * fy); if (fl < 0.1f) return; fx /= fl; fy /= fl;
+    float lx = -fy, ly = fx, gz0 = lamps_[0].z; { float g_ = 0.0f; if (cw_floor(&world, lamps_[0].x, lamps_[0].y, lamps_[0].z + 1.0f, &g_)) gz0 = g_; }
+    static const float TRY_[6][2] = { { 2.9f, 0.9f }, { 2.5f, 0.9f }, { 3.3f, 1.0f }, { 2.9f, 1.4f }, { 2.1f, 1.0f }, { 1.6f, 1.0f } };      /* (well to the side of the doorway, so it is out of the way) */      /* (along the wall to the door's left, in from the wall): the first with floor under it wins */
+    for (int t = 0; t < 6; t++) { float x = doors_[best].cx + lx * TRY_[t][0] - fx * TRY_[t][1], y = doors_[best].cy + ly * TRY_[t][0] - fy * TRY_[t][1], gz = 0.0f;
+        if (cw_floor(&world, x, y, gz0 + 1.0f, &gz) && gz - gz0 < 0.6f && gz0 - gz < 4.0f) {      /* (the floor by the doors is lower than the lantern's: anything up to 4 m down counts) */ g_cn[0] = x; g_cn[1] = y; g_cn[2] = atan2f(ly, lx); char t_[120]; snprintf(t_, sizeof t_, "chapel note: left of door %d (try %d), table at %.2f %.2f", best, t, x, y); maplog("%s%s", t_, ""); return; } }
+    maplog("chapel note: no floor left of the north door, the table stays by the lantern%s%s", "", "");
+}
+static int chapel_note_pos(float *x_, float *y_) { if (strcasecmp(cur_map, "oedonchapel") || !(g_story & 1) || nLamps < 1) return 0; chapel_spot(); *x_ = g_cn[0]; *y_ = g_cn[1]; return 1; }      /* chapel_note: once Gilbert is dead the note lies on its table, and it stays there (read or not) */
+static int sick2_note_pos(float *x_, float *y_) { if (strcasecmp(cur_map, "ic_sickroom2")) return 0;      /* (it stays after it is read) */ *x_ = -25.3f; *y_ = 6.08f; return 1; }      /* sick2_note: the glow on the table in the other sickroom, until its note is read */
 static int g_gil_gone;      // gil_gate: the estate doors have been opened, so Gilbert no longer talks through his window
 static int g_lamp_ui, g_lamp_sel, g_lamp_go, g_lamp_i, g_lamp_dream, g_lamp_ws;      // lamp_menu: the lantern's menu (rest / travel / leave); go: 1 rest, 2 rest and travel
 static float wup_mul(int w) { return (w >= 0 && w < NWPN) ? 1.0f + 0.11f * g_wlv[w] : 1.0f; }      // each upgrade level adds 11% damage (+10 = x2.1)
@@ -999,7 +1072,7 @@ static const char *inv_desc(const InvRow *r) {         // item text in the dialo
     }
 }
 typedef struct { float x, y, z, yaw; int type; } Spawn;        // creature placements from the map: type 1 = rat, 2 = carrion crow
-#define MAX_SPAWNS 48
+#define MAX_SPAWNS 96
 static Spawn spawns[MAX_SPAWNS]; static int nSpawns;
 static Pickup picks[MAX_PICKS]; static int nPicks;
 typedef struct { float x, y, z, yaw; } BoulderSp;                   // BoulderSpawner*: where a rolling boulder starts and which way it rolls
@@ -1183,6 +1256,11 @@ static int load_interact(const char *path) {
             for (int k = 0; k < 3; k++) if (T3[k].p && T3[k].w) { glGenTextures(1, dst[k]); tex_upload(*dst[k], T3[k].w, T3[k].h, T3[k].p); }
             free(cb);
         }
+    }
+    if (q + 8 <= (size_t)sz && memcmp(d + q, "ICR1", 4) == 0) {                     // obj_editor: each instance's collision triangles (first, count)
+        memcpy(&n, d + q + 4, 4); q += 8;
+        if (n && q + (size_t)n * 8 <= (size_t)sz) { free(g_icr); g_icr = malloc((size_t)n * 8); if (g_icr) { memcpy(g_icr, d + q, (size_t)n * 8); g_nicr = n; } }
+        q += (size_t)n * 8;
     }
     free(d);
     return 1;
@@ -1558,7 +1636,7 @@ static int g_axe2h = 0;           // the Hunter's Axe is held in both hands (the
 static uint32_t g_ax_v0, g_ax_nv; static float *g_ax_rest0, g_ax_axis[3], g_ax_cur = 0.0f, g_ax_k = 1.0f, g_ax_off = 0.0f; static int g_ax_ready = 0;
 static int g_hide_wpn;      // ladder_hide: set while he climbs: both hands are busy, so the weapons are put away
 static int wsec_vis(int w) {      // is the weapon (or attire piece) with this id drawn right now?
-    if (CUR != &HUNT) return w == 4 && CUR->show_pistol;      // eil_bom: Eileen's Blades of Mercy are drawn while she fights
+    if (CUR != &HUNT) return (w == 4 || w == 6) && CUR->show_pistol;      // eil_bom: Eileen's Blades of Mercy are drawn while she fights (npc_buss: and Henryk's blunderbuss, the Hunter's own mesh, in his left hand)
     if (w == 13) return !g_hide_wpn && wpn_r() == 11 && g_toni_t > 0.0f;      // toni_fx: the Tonitrus' lightning cards
     if (g_hide_wpn && w < 20) return 0;
     if (g_axe2h && w != 1 && w < 20 && w == wpn_l()) return 0;       // two-handed axe: the other hand is empty
@@ -1573,7 +1651,7 @@ static int wsec_vis(int w) {      // is the weapon (or attire piece) with this i
     return 0;
 }
 static int fopen_exists(const char *p) { FILE *f_ = fopen(p, "rb"); if (f_) { fclose(f_); return 1; } return 0; }
-static int g_wadd_only = 0;      // 1: add just the Blades of Mercy meshes to the character CUR points at (Eileen), not to the Hunter
+static int g_wadd_only = 0;      // 1: add just the Blades of Mercy meshes to the character CUR points at (Eileen), not to the Hunter; 2: just the blunderbuss (Henryk)
 static int hunter_add_weapons(const char *path) {
     FILE *f = fopen(path, "rb"); if (!f) return 0;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
@@ -1616,11 +1694,11 @@ static int hunter_add_weapons(const char *path) {
         size_t secp = p, vp = secp + 12 * (size_t)nS, ip = vp + 20 * (size_t)nV; p = ip + 2 * (size_t)nI;
         if (p > (size_t)sz) break;
         int gid = -1; for (unsigned k = 0; k < sizeof IDS / sizeof *IDS; k++) if (!strcmp(IDS[k].n, name)) gid = IDS[k].id;
-        if (gid < 0 || H.nV + nV > 65535 || (g_wadd_only && gid != 4)) continue;
+        if (gid < 0 || H.nV + nV > 65535 || (g_wadd_only == 1 && gid != 4) || (g_wadd_only == 2 && gid != 6)) continue;
         if (gid == 15 && !g_wadd_only) g_ml_have = 1;
         if (gid == 16 && !g_wadd_only) g_ml_t_have = 1;
         uint32_t t0 = H.nT, s0 = H.nS, v0 = H.nV, i0 = H.nI; int share_ = -1;
-        { static int bomt_ = -1; if (!g_wadd_only) bomt_ = -1; else if (nT == 1) { if (bomt_ >= 0) share_ = bomt_; else bomt_ = (int)t0; } }      // eil_bom: the second blade reuses the first one's texture
+        { static int bomt_ = -1; if (!g_wadd_only) bomt_ = -1; else if (g_wadd_only == 1 && nT == 1) { if (bomt_ >= 0) share_ = bomt_; else bomt_ = (int)t0; } }      // eil_bom: the second blade reuses the first one's texture
         if (share_ < 0) { H.tex = realloc(H.tex, (size_t)(H.nT + nT) * sizeof(GLuint)); glGenTextures(nT, H.tex + t0); }
         if (share_ < 0) { size_t q = texp; for (uint32_t t = 0; t < nT; t++) { uint8_t l = d[q++]; q += l; uint16_t tw, th; memcpy(&tw, d + q, 2); memcpy(&th, d + q + 2, 2); q += 4; tex_upload(H.tex[t0 + t], tw, th, d + q); q += (size_t)tw * th * 4; } }
         H.sec = realloc(H.sec, (size_t)(H.nS + nS) * sizeof(HSection));
@@ -2312,6 +2390,35 @@ static void ui_quad(const char *name, float x, float y, float w, float h, float 
     glTexCoordPointer(2, GL_FLOAT, 0, uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
+/* echo_eye: P_EchoEye as the lock-on marker's glow. Every 0.33 s a ring of the lock-on picture is born on the marker, spins slowly (up to 0.2 turn/s either way), swells to about twice its size and fades out over 2 s; moving the marker leaves short 0.4 s rings behind it. Blue-violet, added to the picture. no_lockeye.txt on the card switches it off. */
+typedef struct { float x, y, age, life, rot, rate; int follow; } EyeP;
+static EyeP g_eye[16]; static float g_eye_acc, g_eye_tacc, g_eye_px, g_eye_py; static int g_eye_had, g_eye_off = -1;
+static void ui_quad_rot(const char *name, float cx, float cy, float size, float ang, float r, float g, float b, float a) {
+    const UiTex *t = ui_get(name); if (!t) return;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f; if (t->crop) { u0 = t->cu0; v0 = t->cv0; u1 = t->cu1; v1 = t->cv1; }
+    float hs = size * hud_k * 0.5f, X = cx * hud_k, Y = cy * hud_k, c_ = cosf(ang) * hs, s_ = sinf(ang) * hs;
+    float v[8] = { X + (-c_ + s_), Y + (-s_ - c_), X + (c_ + s_), Y + (s_ - c_), X + (-c_ - s_), Y + (-s_ + c_), X + (c_ - s_), Y + (s_ + c_) };
+    float uv[8] = { u0, v0, u1, v0, u0, v1, u1, v1 };
+    glBindTexture(GL_TEXTURE_2D, t->id); glColor4f(r, g, b, a); glVertexPointer(2, GL_FLOAT, 0, v); glTexCoordPointer(2, GL_FLOAT, 0, uv); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+static void eye_spawn(float x, float y, float life, int follow) {
+    int k_ = -1; for (int i = 0; i < 16; i++) if (g_eye[i].life <= 0.0f) { k_ = i; break; } if (k_ < 0) return;
+    EyeP *e = &g_eye[k_]; e->x = x; e->y = y; e->age = 0.0f; e->life = life; e->rot = (float)(rand() & 1023) / 1023.0f * 6.2832f; e->rate = ((float)(rand() & 1023) / 1023.0f * 0.4f - 0.2f) * 6.2832f; e->follow = follow;
+}
+static void eye_hud(float mx, float my, float dt) {
+    if (g_eye_off < 0) g_eye_off = fopen_exists("ux0:data/bbpsx/no_lockeye.txt") ? 1 : 0;
+    if (g_eye_off) return;
+    if (dt > 0.1f) dt = 0.1f;
+    g_eye_acc += 3.0f * dt; while (g_eye_acc >= 1.0f) { g_eye_acc -= 1.0f; eye_spawn(0.0f, 0.0f, 2.0f, 1); }
+    if (g_eye_had) { float dx = mx - g_eye_px, dy = my - g_eye_py, d_ = sqrtf(dx * dx + dy * dy); g_eye_tacc += d_ / 30.0f; int n_ = 0; while (g_eye_tacc >= 1.0f && n_ < 2) { g_eye_tacc -= 1.0f; n_++; float u_ = (float)n_ / 3.0f; eye_spawn(g_eye_px + dx * u_, g_eye_py + dy * u_, 0.4f, 0); } if (g_eye_tacc > 1.0f) g_eye_tacc = 0.0f; }
+    g_eye_px = mx; g_eye_py = my; g_eye_had = 1;
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);      /* added to the picture, like the original's glow */
+    for (int i = 0; i < 16; i++) { EyeP *e = &g_eye[i]; if (e->life <= 0.0f) continue; e->age += dt; if (e->age >= e->life) { e->life = 0.0f; continue; }
+        float k = e->age / e->life, sc = 1.0f + 1.04f * k, al = (1.0f - k) * (e->follow ? 0.16f : 0.07f);      /* eye_subtle: faint, the trail fainter still */
+        ui_quad_rot("T_lockon", e->follow ? mx : e->x, e->follow ? my : e->y, 110.0f * sc, e->rot + e->rate * e->age, 0.88f, 0.90f, 1.0f, al); }      /* nearly white, a touch of blue */
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glColor4f(1, 1, 1, 1);
+}
+static void eye_reset(void) { for (int i = 0; i < 16; i++) g_eye[i].life = 0.0f; g_eye_had = 0; g_eye_acc = 0.0f; g_eye_tacc = 0.0f; }
 static float g_rallyf = 0.0f;   /* (health + recoverable health) / max, for the orange part of the health bar */
 #define RALLY_GRACE   1.2f      /* s after a hit that the lost health stays fully recoverable */
 #define RALLY_DRAIN   8.0f      /* HP/s it then fades at */
@@ -2357,7 +2464,8 @@ static int g_wm_mode = 0; static const char *g_md_txt[2]; static int g_rush = 0,
 static int g_gb_dead;      // (defined with the Gilbert code)
 static int g_rs[8];      // boss_rush: the story flags as they were when the run began (gas, cb, gb, gh dead; their redo flags): the run puts them back at the end, and the night does not deepen while it lasts
 static void rush_snap(void) { g_rs[0] = g_gas_dead; g_rs[1] = g_cb_dead; g_rs[2] = g_gb_dead; g_rs[3] = g_gh_dead; g_rs[4] = g_gas_redo; g_rs[5] = g_cb_redo; g_rs[6] = g_gb_redo; g_rs[7] = g_gh_redo; }
-static void rush_unsnap(void) { g_gas_dead = g_rs[0]; g_cb_dead = g_rs[1]; g_gb_dead = g_rs[2]; g_gh_dead = g_rs[3]; g_gas_redo = g_rs[4]; g_cb_redo = g_rs[5]; g_gb_redo = g_rs[6]; g_gh_redo = g_rs[7]; }
+static int g_hfire; static int g_nhf = -1;      /* (the burning-house latch, defined with the Dream code) */
+static void rush_unsnap(void) { g_hfire = 0; g_nhf = -1; g_gas_dead = g_rs[0]; g_cb_dead = g_rs[1]; g_gb_dead = g_rs[2]; g_gh_dead = g_rs[3]; g_gas_redo = g_rs[4]; g_cb_redo = g_rs[5]; g_gb_redo = g_rs[6]; g_gh_redo = g_rs[7]; }
 static int gas_night(void) { return g_rush ? g_rs[0] : g_gas_dead; }      // is the night deep (Gascoigne fell for real)?
 static const char *const RUSH_MAPS[5] = { "clericbeastarena", "gascoignearena", "ge_bossarena", "romlake", "romarena" };      // (the fourth fight: Rom in her lake, the fifth the Amygdala at Byrgenwerth; the sixth is Gehrman, in the Dream itself: no map to load)      // BP_GravestoneLevelLoader3 / _2 in MP_HuntersDream
 static int g_prompt_x = 0;      /* 1 = a pickup / echo drop is in reach (press X) */
@@ -5933,6 +6041,16 @@ static float fa_run(const char *str, float x, float y, float capH, float r, floa
         { int tl = 0; const char *ic = fa_tok(str, q, &tl);
           if (ic) { float isz = capH * 1.3f, tn = (r + g + b) > 0.01f ? 1.0f : 0.0f; if (draw) { ui_quad(ic, x + w, y - capH * 0.25f, isz, isz, 1.0f, tn, tn, tn, a); glBindTexture(GL_TEXTURE_2D, faTex); } w += isz + capH * 0.25f; q += tl - 1; continue; } }
         int ch = toupper((unsigned char)*q), idx = ch >= '0' && ch <= '9' ? ch - '0' : (ch >= 'A' && ch <= 'Z' ? 10 + ch - 'A' : -1);
+        if (idx < 0 && (ch == ',' || ch == '.' || ch == ':' || ch == '\'' || ch == '-')) {      /* fa_punct: the capitals font has only A-Z and 0-9; a comma, full stop, colon, apostrophe or dash is drawn as small blocks instead of vanishing */
+            float d_ = 5.5f * sc, adv_ = (ch == '-' ? 16.0f : 11.0f) * sc;
+            if (draw) { glDisable(GL_TEXTURE_2D); float bx_ = x + w + 2.5f * sc, base_ = y + capH;
+                if (ch == ',' || ch == '.') hud_rect(bx_ * hud_k, (base_ - d_) * hud_k, d_ * hud_k, d_ * hud_k, r, g, b, a);
+                if (ch == ',') hud_rect((bx_ + d_ * 0.45f) * hud_k, base_ * hud_k, d_ * 0.55f * hud_k, d_ * 0.9f * hud_k, r, g, b, a);
+                if (ch == ':') { hud_rect(bx_ * hud_k, (base_ - d_) * hud_k, d_ * hud_k, d_ * hud_k, r, g, b, a); hud_rect(bx_ * hud_k, (base_ - capH * 0.6f) * hud_k, d_ * hud_k, d_ * hud_k, r, g, b, a); }
+                if (ch == '\'') hud_rect(bx_ * hud_k, y * hud_k, d_ * 0.6f * hud_k, d_ * 1.4f * hud_k, r, g, b, a);
+                if (ch == '-') hud_rect(bx_ * hud_k, (y + capH * 0.5f - d_ * 0.4f) * hud_k, (adv_ - 5.0f * sc) * hud_k, d_ * 0.8f * hud_k, r, g, b, a);
+                glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, faTex); }
+            w += adv_; continue; }
         if (idx < 0) { w += 14.0f * sc; continue; }
         float adv = FA_ADV[idx] * sc;
         if (draw) {
@@ -5988,6 +6106,11 @@ static float fb_run(const char *str, float x, float y, float capH, float r, floa
         w += adv;
     }
     return w;
+}
+static void hud_text_mc(const char *str, float xc, float y, float sz, float r, float g, float b, float a) {      /* like hud_text, but in the dialogue font: lower case and brackets (the capitals-only font is used if dlgfont.bin is missing) */
+    float w = fb_run(str, 0, 0, 5.0f * sz, 0, 0, 0, 0, 0), x = xc - w * 0.5f;
+    fb_run(str, x + sz * 0.4f, y + sz * 0.4f, 5.0f * sz, 0, 0, 0, a * 0.85f, 1);
+    fb_run(str, x, y, 5.0f * sz, r, g, b, a, 1);
 }
 // Right-aligned number at x (HUD units); `s` sizes it (cap height = 5 s)
 static void hud_number(int val, float xr, float y, float s, float r, float g, float b) {
@@ -8595,7 +8718,7 @@ static void boss_hud(float dt) {
         hud_rect(bx * hud_k, by * hud_k, bw * hud_k, 14 * hud_k, 0.18f, 0.03f, 0.03f, 1.0f);
         hud_rect(bx * hud_k, by * hud_k, bw * g_boss_hpf * hud_k, 14 * hud_k, 0.75f, 0.08f, 0.08f, 1.0f);
         glEnable(GL_TEXTURE_2D);
-        hud_text(g_boss_name, W * 0.5f, by - 34, 5.0f, 0.9f, 0.85f, 0.8f, 1.0f);
+        hud_text_mc(g_boss_name, W * 0.5f, by - 36, 5.4f, 0.9f, 0.85f, 0.8f, 1.0f);      /* boss_names_mc */
     }
     if (g_banner_t > 0.0f) {
         g_banner_t -= dt;
@@ -8621,6 +8744,8 @@ static void boss_hud(float dt) {
         float a = g_msg_t < 0.5f ? g_msg_t / 0.5f : 1.0f; if (a < 0.0f) a = 0.0f;
         hud_text(g_msg, W * 0.5f, Hh * 0.64f, 3.4f, 0.96f, 0.9f, 0.76f, a);
     }
+    if (g_lampoff_t > 0.0f && !g_wm_open) hud_text_mc("the lamp isn't functional for now", W * 0.5f, Hh * 0.64f, 3.4f, 0.96f, 0.9f, 0.76f, g_lampoff_t < 0.5f ? g_lampoff_t / 0.5f : 1.0f);
+    if (g_lampoff_t > 0.0f) { g_lampoff_t -= dt; if (g_lampoff_t < 0.0f) g_lampoff_t = 0.0f; }
 }
 
 // ---- item_icons: the game's item art (itemicons.bin, packed by make_itemicons.sh) for the inventory ----
@@ -8888,7 +9013,7 @@ static void inv_draw_items(int vials, int bullets) {
             else if (t == 0) ui_quad("T_IconBloodVial", sx + 9, sy_ + 9, TS - 18, TS - 18, 1.0f, 1, 1, 1, on ? 1.0f : 0.55f);
             else { static const char *TA_[INV_TABS] = { "USE", "KEY", "STN", "R", "L", "ATT" }; fa_run(TA_[t], sx + 9.0f, sy_ + TS * 0.5f - 9.0f, 18.0f, 0.9f, 0.82f, 0.62f, on ? 1.0f : 0.5f, 1); }
         }
-        { char tn_[48]; mn_tc(INV_TAB_NAME[g_inv_tab], tn_, sizeof tn_); fb_run(tn_, px + INV_TABS * 74.0f + 10.0f, ty + S * 0.5f - 11.0f, 22.0f, 0.93f, 0.85f, 0.65f, 1.0f, 1); }
+        { char tn_[48]; mn_tc(INV_TAB_NAME[g_inv_tab], tn_, sizeof tn_); fb_run(tn_, px + 4.0f, ty + S + 2.0f, 18.0f, 0.93f, 0.85f, 0.65f, 1.0f, 1); }      /* (the category name sits under the tab row, clear of the item panel on the right) */
     }
     float gy = ty + S + 34.0f; int selrow = g_inv_sel / INV_COLS, top = selrow - (VIS - 1); if (top < 0) top = 0;
     int rowsTotal = n > 0 ? (n - 1) / INV_COLS + 1 : 1; if (top > rowsTotal - 1) top = rowsTotal - 1; if (top < 0) top = 0;
@@ -8937,7 +9062,7 @@ static void inv_draw_status(void) {
 }
 static void inv_draw_system(void) {
     float W = RES_W / hud_k, Hh = RES_H / hud_k; float px = W * 0.085f, py = Hh * 0.13f, gw = 6 * 96.0f - 12.0f;
-    mn_frame(px, py, gw, W, Hh, "SYSTEM");
+    mn_frame(px, py, gw, W, Hh, g_sys_pg == 2 ? "EDITORS" : g_sys_pg ? "ADVANCED DISPLAY" : "SYSTEM");
     for (int i = 0; i < SYS_N; i++) {
         float stp_ = fminf(50.0f, (Hh - 80.0f - (py + 70.0f)) / (float)SYS_N);      // sys_fit: every row has to fit above the footer
         float y = py + 70.0f + i * stp_; int sel = i == g_sys_sel; char t_[96]; mn_tc(g_sys_txt[SYS_MAP[i]], t_, sizeof t_);
@@ -9110,7 +9235,8 @@ static void draw_hud(float hpf, float stf, float dt, int vials, int bullets, int
             fb_run(ln, px + 22.0f, ly, 21.0f, 0.95f, 0.92f, 0.82f, 1.0f, 1); ly += 32.0f;
             p_ += len; while (*p_ == ' ') p_++;
         }
-        { float pu = 0.6f + 0.4f * sinf(tsec_hud * 6.0f); fb_run(g_dlg_i + 1 < g_dlg_n ? ">" : "{X}", px + pw - 40.0f, py + ph - 38.0f, 18.0f, pu, pu, pu * 0.8f, 1.0f, 1); }
+        if (GL_ASK) fb_run("{X}  Help her        {O}  Refuse", px + 22.0f, py + ph - 38.0f, 18.0f, 0.95f, 0.85f, 0.6f, 1.0f, 1);
+        else { float pu = 0.6f + 0.4f * sinf(tsec_hud * 6.0f); fb_run(g_dlg_i + 1 < g_dlg_n ? ">" : "{X}", px + pw - 40.0f, py + ph - 38.0f, 18.0f, pu, pu, pu * 0.8f, 1.0f, 1); }
         glDisable(GL_TEXTURE_2D);
     }
     if (g_wm_open) {      // tombstone menu, laid out like the title menu: the title picture dimmed behind it, a plain serif list, a faint light bar that slides to the picked entry
@@ -9134,6 +9260,7 @@ glDisable(GL_TEXTURE_2D); hud_rect(0, 0, (float)RES_W, (float)RES_H, 0.0f, 0.0f,
             fb_run(t, sw_ * 0.5f - tw_ * 0.5f + 1.0f, ry + 1.0f, cap, 0.0f, 0.0f, 0.0f, 0.7f, 1);
             if (on) fb_run(t, sw_ * 0.5f - tw_ * 0.5f, ry, cap, 1.0f, 0.97f, 0.86f, 1.0f, 1); else fb_run(t, sw_ * 0.5f - tw_ * 0.5f, ry, cap, 0.72f, 0.7f, 0.66f, 0.9f, 1);
         }
+        if (g_lampoff_t > 0.0f) { const char *m_ = "the lamp isn't functional for now"; float mw_ = fb_run(m_, 0, 0, 20.0f, 0, 0, 0, 0, 0), al_ = g_lampoff_t < 0.5f ? g_lampoff_t / 0.5f : 1.0f; fb_run(m_, sw_ * 0.5f - mw_ * 0.5f + 1.0f, sh_ - 112.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.8f * al_, 1); fb_run(m_, sw_ * 0.5f - mw_ * 0.5f, sh_ - 113.0f, 20.0f, 0.96f, 0.82f, 0.5f, al_, 1); }
         { const char *h_ = g_wm_mode ? "{D-PAD UP}{D-PAD DOWN}  Move      {X}  Select      {O}  Back" : "{D-PAD UP}{D-PAD DOWN}  Move      {X}  Travel      {O}  Back"; float hw_ = fb_run(h_, 0, 0, 12.0f, 0, 0, 0, 0, 0); fb_run(h_, sw_ * 0.5f - hw_ * 0.5f, sh_ - 40.0f, 12.0f, 0.75f, 0.75f, 0.78f, 0.6f, 1); }
         glDisable(GL_TEXTURE_2D);
     }
@@ -9200,13 +9327,13 @@ glDisable(GL_TEXTURE_2D); hud_rect(0, 0, (float)RES_W, (float)RES_H, 0.0f, 0.0f,
             ui_quad("huntersymbol", rx - nd * 24.0f - 36, 14, 29, 39, 1.0f, 1, 1, 1, 1);
         }
         { float rx_ = (RES_W / hud_k) - 25; int nd_ = 1; for (int e = g_insight; e >= 10; e /= 10) nd_++; hud_number(g_insight, rx_, 112, 3.5f, 0.85f, 0.78f, 0.62f); ui_quad("T_insighticon", rx_ - nd_ * 14.0f - 38, 104, 32, 32, 1.0f, 1, 1, 1, 1); }      // hud_insight: the insight icon and number, always shown under the echoes
-        if (lsx >= 0.0f) ui_quad("T_lockon", lsx / hud_k - 55.0f, lsy / hud_k - 55.0f, 110, 110, 1.0f, 1, 1, 1, 1);   // lock-on marker
+        if (lsx >= 0.0f) { eye_hud(lsx / hud_k, lsy / hud_k, dt); ui_quad("T_lockon", lsx / hud_k - 55.0f, lsy / hud_k - 55.0f, 110, 110, 1.0f, 1, 1, 1, 1); } else eye_reset();   /* lock-on marker, with the echo eye pulsing round it */
         if (ehpf >= 0.0f) {                               // enemy health (bottom right, like CanvasEnemyInfo)
             float bx = (RES_W / hud_k) - 50 - 300, by = (RES_H / hud_k) - 26 - 28 - 20;
             ui_quad("healthBg", bx, by, 300, 28, 1.0f, 1, 1, 1, 1);
             ui_quad("healthFg", bx, by, 300, 28, ehpf, 1, 1, 1, 1);
             if (edmg > 0) hud_number(edmg, bx + 300, by - 40, 5.0f, 1.0f, 0.85f, 0.6f);
-            if (g_en_name[0]) { float sz_ = 20.0f, w_ = fa_run(g_en_name, 0, 0, sz_, 0, 0, 0, 0, 0); if (w_ > 292.0f) { sz_ *= 292.0f / w_; w_ = 292.0f; } fa_run(g_en_name, bx + 300 - w_, by - 4 - sz_, sz_, 0.9f, 0.85f, 0.8f, 1.0f, 1); }      // eileen_name: small enough to sit over the bar
+            if (g_en_name[0]) { float sz_ = 21.0f, w_ = fb_run(g_en_name, 0, 0, sz_, 0, 0, 0, 0, 0); if (w_ > 292.0f) { sz_ *= 292.0f / w_; w_ = 292.0f; } fb_run(g_en_name, bx + 300 - w_, by - 4 - sz_, sz_, 0.9f, 0.85f, 0.8f, 1.0f, 1); }      // eileen_name: small enough to sit over the bar
         }
     } else {
         // fallback (no ui.bin): plain bars
@@ -9234,6 +9361,8 @@ glDisable(GL_TEXTURE_2D); hud_rect(0, 0, (float)RES_W, (float)RES_H, 0.0f, 0.0f,
     }
     boss_hud(dt);
     if (g_pe_on && g_pe_txt[0]) fa_run(g_pe_txt, 24.0f, RES_H / hud_k - 70.0f, 20.0f, 1.0f, 0.95f, 0.7f, 1.0f, 1);
+    if ((g_oe_on || g_ep_on) && g_oe_txt[0]) { char l1_[120]; const char *nl_ = strchr(g_oe_txt, '\n'); size_t n1_ = nl_ ? (size_t)(nl_ - g_oe_txt) : strlen(g_oe_txt); if (n1_ > 119) n1_ = 119; memcpy(l1_, g_oe_txt, n1_); l1_[n1_] = 0;      /* obj_editor / enemy_placer */
+        fa_run(l1_, 24.0f, RES_H / hud_k - (nl_ ? 92.0f : 70.0f), 20.0f, 1.0f, 0.95f, 0.7f, 1.0f, 1); if (nl_) fa_run(nl_ + 1, 24.0f, RES_H / hud_k - 66.0f, 16.0f, 0.85f, 0.85f, 0.85f, 1.0f, 1); }
     if (g_te_on && g_te_txt[0]) { { char l1_[100]; const char *nl_ = strchr(g_te_txt, '\n'); size_t n1_ = nl_ ? (size_t)(nl_ - g_te_txt) : strlen(g_te_txt); if (n1_ > 99) n1_ = 99; memcpy(l1_, g_te_txt, n1_); l1_[n1_] = 0; fa_run(l1_, 24.0f, RES_H / hud_k - 76.0f, 18.0f, 1.0f, 0.95f, 0.7f, 1.0f, 1); if (nl_) fa_run(nl_ + 1, 24.0f, RES_H / hud_k - 50.0f, 14.0f, 0.85f, 0.82f, 0.66f, 1.0f, 1); } glDisable(GL_TEXTURE_2D); { float cx_ = RES_W * 0.5f, cy_ = RES_H * 0.5f; hud_rect(cx_ - 9.0f, cy_ - 1.0f, 18.0f, 2.0f, 1, 1, 0.6f, 0.9f); hud_rect(cx_ - 1.0f, cy_ - 9.0f, 2.0f, 18.0f, 1, 1, 0.6f, 0.9f); } }
     if (g_inv_open) inv_draw(vials, bullets);
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
@@ -9326,23 +9455,35 @@ static float dz(int v) {                       // stick 0..255 -> -1..1 with dea
 }
 
 
+/* object_blur: per-object motion blur. While the scene's characters are drawn each one is noted (g_obr). After the scene, ob_apply() draws every noted character again with a velocity shader, writing how far each of its pixels moved since the last frame into the picture's ALPHA channel only (depth-tested against the scene, so a creature behind a wall leaves no trace), and then blurs the picture along those directions. Everything that is not a character stays sharp. */
+typedef struct { Char *c; float x, y, z, f; float pv[16]; } ObRec;
+static ObRec g_obr[16]; static int g_ob_n = 0, g_ob_rec = 0, g_vel_on = 0, g_ob_lvl = 0, g_ob_bad = 0;
+static const float *g_vel_prev; static float g_vel_pp[4]; static GLint g_vel_wvpP = -1;
+static void ob_record(const float *pv, float x, float y, float z, float face) {
+    if (g_ob_n >= 16 || !CUR || !CUR->skinned || CUR->nV == 0 || CUR->nV > 20000) return;
+    for (int i = 0; i < g_ob_n; i++) if (g_obr[i].c == CUR) return;
+    ObRec *r = &g_obr[g_ob_n++]; r->c = CUR; r->x = x; r->y = y; r->z = z; r->f = face; memcpy(r->pv, pv, sizeof r->pv);
+}
+
 // Draws the posed Hunter with the PS1 shader. pv = projection * view (column-major).
 static int g_in_chair = 0;      // gi_intro: drawing the wheelchair (the camera rig's own mesh is skipped)
 static void draw_hunter_ps1(const PS1Shader *sh, const float *pv, float x, float y, float z, float face) {
+    if (g_ob_rec && !g_vel_on) ob_record(pv, x, y, z, face);
     float c = cosf(face), s = sinf(face), my_ = (CUR == &HUNT && g_lefty) ? -1.0f : 1.0f;      // left_hand: the model's side axis is flipped
     float model[16] = { c, s, 0, 0,  -s * my_, c * my_, 0, 0,  0, 0, 1, 0,  x, y, z, 1 };
     float wvp[16];
     mat_mul(wvp, pv, model);
     glUniformMatrix4fv(sh->wvp, 1, GL_FALSE, wvp);
-    glUniform2f(sh->uvOffset, 0.0f, 0.0f);
-    glUniform1f(sh->affineAmt, 0.0f);
+    if (sh->uvOffset >= 0) glUniform2f(sh->uvOffset, 0.0f, 0.0f);
+    if (sh->affineAmt >= 0) glUniform1f(sh->affineAmt, 0.0f);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, H.skinned);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (const char *)H.skinned + 12);
+    if (g_vel_on) { float cp_ = cosf(g_vel_pp[3]), sp_ = sinf(g_vel_pp[3]); float mp_[16] = { cp_, sp_, 0, 0,  -sp_ * my_, cp_ * my_, 0, 0,  0, 0, 1, 0,  g_vel_pp[0], g_vel_pp[1], g_vel_pp[2], 1 }; float wp_[16]; mat_mul(wp_, pv, mp_); glUniformMatrix4fv(g_vel_wvpP, 1, GL_FALSE, wp_); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 20, g_vel_prev); }
     for (uint32_t i = 0; i < H.nS; i++) {
         if (g_in_chair && H.sec[i].flag == 0) continue;
-        if (H.sec[i].flag == 3 && !H.show_alt) continue;      // note_open: a messenger's open note
+        if (H.sec[i].flag == 99 || (H.sec[i].flag == 3 && !H.show_alt)) continue;      // note_open: a messenger's open note
         if (H.sec[i].flag >= 10 && H.sec[i].flag <= 14 && g_mhat != (int)H.sec[i].flag - 9) continue; if (H.sec[i].flag >= 5 && H.sec[i].flag <= 8 && !((H.mw_show >> (H.sec[i].flag - 5)) & 1)) continue;      // messenger_hats: only the worn hat
         if (H.sec[i].flag == 2 && (H.show_alt || !H.show_pistol || (CUR == &HUNT && (wpn_l() != 5 || g_pistol_ext)))) continue;      // the pistol: only while firing, and only when it is the left-hand weapon
         if (H.hide_w && (int)i >= H.wsec_lo && (int)i <= H.wsec_i) continue;
@@ -9368,7 +9509,7 @@ static void draw_hunter_ps1_part(const PS1Shader *sh, const float *pv, float x, 
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, H.skinned); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (const char *)H.skinned + 12);
     static uint16_t tmp[60000];
     for (uint32_t i = 0; i < H.nS; i++) {
-        if (H.sec[i].flag == 3 && !H.show_alt) continue;      // note_open: a messenger's open note
+        if (H.sec[i].flag == 99 || (H.sec[i].flag == 3 && !H.show_alt)) continue;      // note_open: a messenger's open note
         if (H.sec[i].flag >= 10 && H.sec[i].flag <= 14 && g_mhat != (int)H.sec[i].flag - 9) continue; if (H.sec[i].flag >= 5 && H.sec[i].flag <= 8 && !((H.mw_show >> (H.sec[i].flag - 5)) & 1)) continue;      // messenger_hats: only the worn hat
         if (H.sec[i].flag == 2 && (H.show_alt || !H.show_pistol || (CUR == &HUNT && (wpn_l() != 5 || g_pistol_ext)))) continue;      // the pistol: only while firing, and only when it is the left-hand weapon
         if (H.hide_w && (int)i >= H.wsec_lo && (int)i <= H.wsec_i) continue;
@@ -9401,7 +9542,7 @@ static void draw_hunter_ffp(float x, float y, float z, float face) {
     glVertexPointer(3, GL_FLOAT, 20, H.skinned);
     glTexCoordPointer(2, GL_FLOAT, 20, (const char *)H.skinned + 12);
     for (uint32_t i = 0; i < H.nS; i++) {
-        if (H.sec[i].flag == 3 && !H.show_alt) continue;      // note_open: a messenger's open note
+        if (H.sec[i].flag == 99 || (H.sec[i].flag == 3 && !H.show_alt)) continue;      // note_open: a messenger's open note
         if (H.sec[i].flag >= 10 && H.sec[i].flag <= 14 && g_mhat != (int)H.sec[i].flag - 9) continue; if (H.sec[i].flag >= 5 && H.sec[i].flag <= 8 && !((H.mw_show >> (H.sec[i].flag - 5)) & 1)) continue;      // messenger_hats: only the worn hat
         if (H.sec[i].flag == 2 && (H.show_alt || !H.show_pistol || (CUR == &HUNT && (wpn_l() != 5 || g_pistol_ext)))) continue;      // the pistol: only while firing, and only when it is the left-hand weapon
         if (H.hide_w && (int)i >= H.wsec_lo && (int)i <= H.wsec_i) continue;
@@ -9466,7 +9607,7 @@ typedef struct {
     int a_cur, a_prev; float t_cur, t_prev, blend, blend_len;
     float face_t;
     float vx, vy, run_v, walk_v;
-    int a_idle, a_walk, a_run, a_atk[4], n_atk, a_hurt[2], n_hurt, a_death, next_atk, next_hurt;
+    int a_idle, a_walk, a_run, a_atk[4], n_atk, a_hurt[6], n_hurt, a_death, next_atk, next_hurt; int a_stag, a_vdeath, a_dalt[6], n_dalt, a_imp[2], n_imp;      /* yh_anims: a stagger pose, the visceral fall, and the other death falls */
     float fs_acc, fs_x, fs_y;            // footstep distance accumulator (rats)
     float xf, xf_t; int xf_dir;      /* henryk_xform: how far his saw cleaver is unfolded (0 closed .. 1 open) */
     int leave; float lv_t, lv_vis, hide_end;       // henryk_leave: 0 stays, 1 walks to the lamp, 2 dissolves in smoke, 3 gone
@@ -9789,12 +9930,18 @@ static volatile float g_rv_wet = 0.06f, g_rv_fb = 0.72f, g_rv_damp = 0.35f; stat
 static int g_snd_port = -1, g_snd_run; static SceUID g_snd_thread = -1;
 static float g_camfx = 1.0f, g_camfy = 0.0f, g_snd_master = 0.7f;
 // ---- volume_ctl: three volume sliders (SYSTEM menu): 0 sound effects, 1 background (ambient loops, music, thunder, bells), 2 voices; saved in volume.txt as percent
-static int g_fps_cap = 60;      /* fps_cap: 60, 30 or 24 frames a second (System menu, fps.txt) */
+static int g_fps_cap = 60;      /* fps_cap: 60, 30 or 24 frames a second (System menu, fps.txt); 45 is gone: on the 60 Hz screen it can only be paced 1, 1, 2 refreshes, which judders more than an even 30 */
 static void fps_cap_step(int d) { static const int V_[3] = { 60, 30, 24 }; int i = 0; for (int k = 0; k < 3; k++) if (V_[k] == g_fps_cap) i = k; i = (i + d + 3) % 3; g_fps_cap = V_[i]; FILE *f_ = fopen("ux0:data/bbpsx/fps.txt", "w"); if (f_) { fprintf(f_, "%d\n", g_fps_cap); fclose(f_); } }
 static void fps_limit(void) {      /* fps_cap: after the swap, wait on the screen refresh until enough time has passed since the previous frame was let go: 25 ms for 30 fps (two refreshes), 25 / 41.7 ms alternating for 24 fps (two, then three). The old version counted waits, but one wait can return at once, so a frame counter showed 60 for the 30 cap and 40 for the 24 cap. */
     static int tog_ = 0; static uint64_t prev_ = 0; uint64_t now_ = sceKernelGetProcessTimeWide();
+    if (g_fps_cap == 45) {      /* fps45: counted in screen refreshes, not in milliseconds (the swap does not always wait for a refresh, so the old time-based wait let it run at about 51): every frame moves the target on by 4/3 of a refresh, and the frame waits until that refresh has come */
+        static long tg3_ = -1; long vc3_ = (long)sceDisplayGetVcount() * 3;
+        if (tg3_ < 0 || vc3_ > tg3_ + 9 || vc3_ < tg3_ - 9) tg3_ = vc3_;
+        tg3_ += 4; int g_ = 0; while ((long)sceDisplayGetVcount() * 3 < tg3_ - 2 && g_++ < 8) sceDisplayWaitVblankStart();
+        prev_ = sceKernelGetProcessTimeWide(); return;
+    }
     if (g_fps_cap < 60 && prev_) {
-        int n_ = g_fps_cap == 30 ? 2 : ((tog_ ^= 1) ? 3 : 2); uint64_t need_ = (uint64_t)(((float)n_ - 0.5f) * 16683.0f);
+        int n_ = g_fps_cap == 30 ? 2 : (g_fps_cap == 45 ? ((++tog_ % 3 == 0) ? 2 : 1) : ((tog_ ^= 1) ? 3 : 2));      /* 45: two refreshes in three get one frame, the third waits two (1, 1, 2 = 22 ms on average) */ uint64_t need_ = (uint64_t)(((float)n_ - 0.5f) * 16683.0f);
         int g_ = 0; while (now_ - prev_ < need_ && g_++ < 8) { sceDisplayWaitVblankStart(); now_ = sceKernelGetProcessTimeWide(); }
     }
     prev_ = now_;
@@ -10395,6 +10542,63 @@ static void glow_add(float x, float y, float z, float r) { glow_add_c(x, y, z, r
 static void glow_add_w(float x, float y, float z, float r, int blue) { g_glow_w = 1; glow_add_c(x, y, z, r, blue); g_glow_w = 0; }
 #define LPAN_MAX 24
 static float g_lpan[LPAN_MAX][7]; static int g_nlpan;      // lamp_panel: untextured flat 5 m quads (the lantern glow planes whose texture was never exported) - not drawn, they become a blue glow instead
+static int g_fl_off = -1, g_fl_n, g_fl_key = -1; static char g_fl_map[40]; static float g_fl[32][3]; static int g_fl_src[32]; static int g_fl_pan[LPAN_MAX]; static GLuint g_fl_tex;
+static int fl_active(void) { if (g_fl_off < 0) g_fl_off = fopen_exists("ux0:data/bbpsx/no_floorlamps.txt") ? 1 : 0; return !g_fl_off && (!strcasecmp(cur_map, "huntersdream") || !strcasecmp(cur_map, "huntersworkshop") || !strcasecmp(cur_map, "ic_sickroom2") || !strcasecmp(cur_map, "oedonchapel") || !strcasecmp(cur_map, "cw_courtyard")); }
+static int g_tb_on; static float g_tb[4];      /* chapel_table: the table the chapel note lies on (x, y, floor z) */
+typedef struct { GLuint vbo, ibo, tex; uint32_t ni; } TblPart; static TblPart g_tblp[8]; static int g_tbl_np = -1; static float g_tbl_e[3] = { 0.90f, 0.60f, 0.79f };      /* sick_table: the sickroom table read back from cache_table.bin (-1 = not tried yet, 0 = none: the plain table is used) */
+static void tbl_load(void) {
+    if (g_tbl_np >= 0) return; g_tbl_np = 0; FILE *f = fopen("ux0:data/bbpsx/cache_table.bin", "rb"); if (!f) { maplog("sick table: no cache_table.bin yet (visit a sickroom), using the plain table%s%s", "", ""); return; }
+    char mg[4]; uint16_t np = 0; float e[3]; if (fread(mg, 1, 4, f) != 4 || memcmp(mg, "TBL1", 4) || fread(&np, 2, 1, f) != 1 || fread(e, 4, 3, f) != 3 || np > 8) { fclose(f); maplog("sick table: cache_table.bin is not readable%s%s", "", ""); return; }
+    int ok = 1; for (int p = 0; p < np && ok; p++) { uint16_t w, h; uint32_t nv, ni; if (fread(&w, 2, 1, f) != 1 || fread(&h, 2, 1, f) != 1 || w == 0 || h == 0 || w > 1024 || h > 1024) { ok = 0; break; }
+        uint8_t *px = malloc((size_t)w * h * 4); if (!px || fread(px, 4, (size_t)w * h, f) != (size_t)w * h) { free(px); ok = 0; break; }
+        if (fread(&nv, 4, 1, f) != 1 || fread(&ni, 4, 1, f) != 1 || nv > 20000 || ni > 60000) { free(px); ok = 0; break; }
+        float *vv = malloc((size_t)nv * 20 + 4); uint16_t *ii = malloc((size_t)ni * 2 + 4);
+        if (!vv || !ii || fread(vv, 20, nv, f) != nv || fread(ii, 2, ni, f) != ni) { free(px); free(vv); free(ii); ok = 0; break; }
+        TblPart *T = &g_tblp[g_tbl_np]; glGenTextures(1, &T->tex); tex_upload(T->tex, w, h, px); free(px);
+        glGenBuffers(1, &T->vbo); glBindBuffer(GL_ARRAY_BUFFER, T->vbo); glBufferData(GL_ARRAY_BUFFER, (size_t)nv * 20, vv, GL_STATIC_DRAW);
+        glGenBuffers(1, &T->ibo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, T->ibo); glBufferData(GL_ELEMENT_ARRAY_BUFFER, (size_t)ni * 2, ii, GL_STATIC_DRAW); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        T->ni = ni; free(vv); free(ii); g_tbl_np++; }
+    fclose(f);
+    if (g_tbl_np > 0) { g_tbl_e[0] = e[0]; g_tbl_e[1] = e[1]; g_tbl_e[2] = e[2]; } { char t_[120]; snprintf(t_, sizeof t_, "sick table: loaded %d parts, %.2f x %.2f x %.2f m%s", g_tbl_np, e[0], e[1], e[2], ok ? "" : " (file cut short)"); maplog("%s%s", t_, ""); }
+}
+static int fl_put(float x, float y, float ztop, float zrange, int src, const char *what) {      /* floor_lamps: a lantern on the first surface (floor or table) found looking down from ztop, no more than zrange below it */
+    for (int k = 0; k < g_fl_n; k++) if (fabsf(g_fl[k][0] - x) + fabsf(g_fl[k][1] - y) < 1.5f) return -1;      /* one lantern per spot */
+    float gz = 0.0f; int ok = cw_floor(&world, x, y, ztop, &gz) && ztop - gz < zrange && g_fl_n < 32; char t_[140];
+    snprintf(t_, sizeof t_, "floor lamp: %s at %.2f %.2f (look from %.2f): %s z %.2f", what, x, y, ztop, ok ? "placed" : "no floor, skipped", ok ? gz : 0.0f); maplog("%s%s", t_, "");
+    if (!ok) return -1; g_fl[g_fl_n][0] = x; g_fl[g_fl_n][1] = y; g_fl[g_fl_n][2] = gz; g_fl_src[g_fl_n] = src; return g_fl_n++;
+}
+static void fl_prep(void) {      /* floor_lamps: a lantern under each glow spot of the Dream and the Workshop (the glow panels, plus the Doll's and Gehrman's glow markers); floorlamps.txt (map x y z) adds more */
+    int key = g_nlpan * 7 + (!strcasecmp(cur_map, "huntersdream") ? 1 : (!strcasecmp(cur_map, "huntersworkshop") ? 2 : (!strcasecmp(cur_map, "ic_sickroom2") ? 3 : 4))) + ((g_story & 35) << 12) + (nLamps << 20);      /* (a note being read changes it) */
+    if (g_fl_key == key && !strcmp(g_fl_map, cur_map)) return; g_fl_key = key; snprintf(g_fl_map, sizeof g_fl_map, "%s", cur_map); g_fl_n = 0; g_tb_on = 0;
+    for (int i = 0; i < LPAN_MAX; i++) g_fl_pan[i] = -1;
+    { char t_[100]; snprintf(t_, sizeof t_, "floor lamps: %d glow panels on %s, lantern sprite %s", g_nlpan, cur_map, lampTex ? "from the map" : "built in"); maplog("%s%s", t_, ""); }
+    for (int i = 0; i < g_nlpan && i < LPAN_MAX; i++) g_fl_pan[i] = fl_put(g_lpan[i][0], g_lpan[i][1], g_lpan[i][2] + 0.3f, 7.0f, i, "glow panel");
+    if (!strcasecmp(cur_map, "huntersdream")) { fl_put(6.75f, -12.95f, 2.3f, 3.0f, -1, "the Doll's glow marker"); fl_put(19.8f, -11.2f, 3.0f, 4.0f, -1, "Gehrman's glow marker"); }
+    { float nx_, ny_; if (sick2_note_pos(&nx_, &ny_)) fl_put(nx_, ny_, g_plz + 1.6f, 3.5f, -1, "the other sickroom's note (on its table)"); }      /* note_lamps: the other sickroom's note glows from a lantern on its table, until it is read */
+    if (!strcasecmp(cur_map, "oedonchapel") && nLamps >= 1) {      /* chapel_table: the chapel note now lies on a table by the lantern, and its glow is a lantern on the table */
+        chapel_spot(); tbl_load(); float tx_ = g_cn[0], ty_ = g_cn[1], gz_ = lamps_[0].z;
+        if (cw_floor(&world, tx_, ty_, lamps_[0].z + 1.0f, &gz_)) { g_tb[0] = tx_; g_tb[1] = ty_; g_tb[2] = gz_; g_tb[3] = g_cn[2]; g_tb_on = 1; char t_[100]; snprintf(t_, sizeof t_, "chapel table at %.2f %.2f %.2f", tx_, ty_, gz_); maplog("%s%s", t_, ""); }
+        float nx_, ny_; if (g_tb_on && chapel_note_pos(&nx_, &ny_) && g_fl_n < 32) { g_fl[g_fl_n][0] = g_tb[0] + cosf(g_tb[3]) * 0.24f; g_fl[g_fl_n][1] = g_tb[1] + sinf(g_tb[3]) * 0.24f; g_fl[g_fl_n][2] = g_tb[2] + (g_tbl_np > 0 ? g_tbl_e[2] : 0.80f); g_fl_src[g_fl_n] = -1; g_fl_n++; maplog("floor lamp: the chapel note's lantern, on its table%s%s", "", ""); } }
+    for (int fi_ = 0; fi_ < 2; fi_++) {      /* floorlamps.txt, then floorlamps_<map>.txt (a map's own lanterns, e.g. the courtyard's either side of the chapel doors) */
+        char fn_[96]; if (fi_) snprintf(fn_, sizeof fn_, "ux0:data/bbpsx/floorlamps_%s.txt", cur_map); else snprintf(fn_, sizeof fn_, "ux0:data/bbpsx/floorlamps.txt");
+        FILE *f = fopen(fn_, "r"); if (f) { char ln[160]; while (fgets(ln, sizeof ln, f)) { char mp[48]; float x, y, z; if (sscanf(ln, "%47s %f %f %f", mp, &x, &y, &z) == 4 && !strcasecmp(mp, cur_map)) fl_put(x, y, z + 1.0f, 3.0f, -1, fi_ ? "floorlamps_<map>.txt" : "floorlamps.txt"); } fclose(f); }
+    }
+}
+static void fl_table_push(Player *p) {      /* chapel_table: the table is solid (it is not in the map's collision, so you are pushed back out of its 0.9 x 0.6 m top, plus your own 0.3 m) */
+    if (!g_tb_on || strcasecmp(cur_map, "oedonchapel") || strcmp(g_fl_map, cur_map) || p->z > g_tb[2] + 0.75f) return;
+    float c = cosf(g_tb[3]), sn = sinf(g_tb[3]), wx = p->x - g_tb[0], wy = p->y - g_tb[1], dx = wx * c + wy * sn, dy = -wx * sn + wy * c, hx = (g_tbl_np > 0 ? 0.5f * fmaxf(g_tbl_e[0], g_tbl_e[1]) : 0.45f) + 0.3f, hy = (g_tbl_np > 0 ? 0.5f * fminf(g_tbl_e[0], g_tbl_e[1]) : 0.30f) + 0.3f;      /* (in the table's own frame: x along its long side) */
+    if (fabsf(dx) >= hx || fabsf(dy) >= hy) return;
+    if (hx - fabsf(dx) < hy - fabsf(dy)) dx = dx < 0.0f ? -hx : hx; else dy = dy < 0.0f ? -hy : hy;
+    p->x = g_tb[0] + dx * c - dy * sn; p->y = g_tb[1] + dx * sn + dy * c;
+}
+static GLuint fl_tex(void) { if (lampTex) return lampTex; if (!g_fl_tex) { static uint8_t px_[16 * 32 * 4]; lamp_fallback_tex(px_); glGenTextures(1, &g_fl_tex); tex_upload(g_fl_tex, 16, 32, px_); } return g_fl_tex; }      /* the map's lantern sprite, or the built-in one when this map has none */
+static void fl_room(int i) {      /* floor_lamps: the Doll and Gehrman stand on their glow markers; they step 1.1 m to one side (their left or right, whichever has floor at their height) so the lantern stands beside them */
+    if (g_fl_off < 0) g_fl_off = fopen_exists("ux0:data/bbpsx/no_floorlamps.txt") ? 1 : 0; if (g_fl_off) return;
+    Enemy *E = &ENS[i]; float yw = E->hyaw, z0 = E->hz; { float oz_ = 0.0f; if (cw_floor(&world, E->hx, E->hy, E->hz + 0.8f, &oz_)) z0 = oz_; }      /* (keeps the height she is pinned at above her floor) */
+    for (int t = 0; t < 4; t++) { float a = yw + (t == 0 ? 1.5708f : (t == 1 ? -1.5708f : (t == 2 ? 3.1416f : 0.0f))), nx = E->hx + cosf(a) * 1.1f, ny = E->hy + sinf(a) * 1.1f, gz = 0.0f;
+        if (cw_floor(&world, nx, ny, E->hz + 0.8f, &gz) && fabsf(gz - z0) < 0.35f) { char t_[120]; snprintf(t_, sizeof t_, "floor lamp: NPC type %d moved from %.2f %.2f to %.2f %.2f", E->type, E->hx, E->hy, nx, ny); maplog("%s%s", t_, ""); E->hx = nx; E->hy = ny; E->hz = gz + (E->hz - z0); return; } }
+    maplog("floor lamp: no room found beside an NPC, left where it was%s%s", "", "");
+}
 static void glow_tex_init(void) {      // glow_v2: 64 px (the old 32 px one banded), a smooth light-like falloff, a colour that runs from deep orange at the edge to pale yellow near the middle, and a second tighter texture for a hot core
     enum { S = 64 }; static uint8_t px[S * S * 4];
     static const float RAMP[5][2][3] = { { { 255, 92, 22 }, { 255, 196, 110 } }, { { 70, 120, 255 }, { 175, 220, 255 } }, { { 255, 150, 50 }, { 255, 238, 190 } }, { { 90, 150, 255 }, { 215, 235, 255 } }, { { 150, 155, 175 }, { 255, 255, 255 } } };      // [4]: the white halo of an item soul
@@ -10477,9 +10681,48 @@ static void soul_ember(float x, float y, float z) {      // a tiny white ember r
         q->max = q->life = 0.9f + frand() * 0.8f; q->size = 0.035f + frand() * 0.03f; q->k = 3; q->ph = frand() * 6.2832f; return;
     }
 }
+/* light_beams: P_LightBeams. Thin pale streaks born inside a 0.75 m sphere, 5 a second, each rising 0.5 to 1 m/s for 1 to 2 s, fading in and out along the original's alpha curve; stretched along their own motion (upright). Every lit lantern has them, and lightbeams.txt on the card adds more: one "map x y z" per line. no_beams.txt switches them off. */
+#define BM_MAX 40
+typedef struct { float x, y, z, vz, age, life; } BeamP;
+static BeamP g_bm[BM_MAX]; static GLuint lbmTex[4]; static int g_bm_off = -1, g_bm_ready;
+static float g_bm_src[10][3]; static int g_bm_nsrc;
+static char g_bmx_map[40]; static float g_bmx[16][3]; static int g_bmx_n;
+static const float BM_ALPHA[16] = { 0.0f, 0.1057f, 0.3564f, 0.6545f, 0.9017f, 0.9999f, 0.9701f, 0.8930f, 0.7806f, 0.6447f, 0.4972f, 0.3498f, 0.2146f, 0.1033f, 0.0279f, 0.0f };
+static float bm_alpha(float u) { float f = u * 15.0f; if (f < 0.0f) f = 0.0f; if (f > 14.999f) f = 14.999f; int i = (int)f; return BM_ALPHA[i] + (BM_ALPHA[i + 1] - BM_ALPHA[i]) * (f - (float)i); }
+static void beam_update(float dt) {
+    if (g_bm_off < 0) g_bm_off = fopen_exists("ux0:data/bbpsx/no_beams.txt") ? 1 : 0;
+    if (g_bm_off) return;
+    for (int i = 0; i < BM_MAX; i++) { BeamP *b = &g_bm[i]; if (b->life <= 0.0f) continue; b->age += dt; if (b->age >= b->life) { b->life = 0.0f; continue; } b->z += b->vz * dt; }
+    if (strcmp(g_bmx_map, cur_map)) { snprintf(g_bmx_map, sizeof g_bmx_map, "%s", cur_map); g_bmx_n = 0;
+        FILE *f = fopen("ux0:data/bbpsx/lightbeams.txt", "r"); if (f) { char ln[160]; while (fgets(ln, sizeof ln, f) && g_bmx_n < 16) { char mp[48]; float x, y, z; if (sscanf(ln, "%47s %f %f %f", mp, &x, &y, &z) == 4 && !strcasecmp(mp, cur_map)) { g_bmx[g_bmx_n][0] = x; g_bmx[g_bmx_n][1] = y; g_bmx[g_bmx_n][2] = z; g_bmx_n++; } } fclose(f); }
+        maplog("light beams: %s%s", g_bmx_n ? "extra spots on this map" : "no extra spots", ""); }
+    g_bm_nsrc = 0;
+    for (int i = 0; i < g_bmx_n && g_bm_nsrc < 10; i++) if (fabsf(g_bmx[i][0] - g_plx) + fabsf(g_bmx[i][1] - g_ply) <= 25.0f) { g_bm_src[g_bm_nsrc][0] = g_bmx[i][0]; g_bm_src[g_bm_nsrc][1] = g_bmx[i][1]; g_bm_src[g_bm_nsrc][2] = g_bmx[i][2]; g_bm_nsrc++; }
+    for (int i = 0; i < nLamps && g_bm_nsrc < 10; i++) if (fabsf(lamps_[i].x - g_plx) + fabsf(lamps_[i].y - g_ply) <= 20.0f && lamp_lit(i)) { g_bm_src[g_bm_nsrc][0] = lamps_[i].x; g_bm_src[g_bm_nsrc][1] = lamps_[i].y; g_bm_src[g_bm_nsrc][2] = lamps_[i].z + 0.9f; g_bm_nsrc++; }
+    for (int q = 0; q < g_bm_nsrc; q++) { if (frand() >= 5.0f * dt) continue;
+        int k_ = -1; for (int i = 0; i < BM_MAX; i++) if (g_bm[i].life <= 0.0f) { k_ = i; break; } if (k_ < 0) break;
+        float dx, dy, dz, d2; do { dx = frand() * 2.0f - 1.0f; dy = frand() * 2.0f - 1.0f; dz = frand() * 2.0f - 1.0f; d2 = dx * dx + dy * dy + dz * dz; } while (d2 > 1.0f);
+        BeamP *b = &g_bm[k_]; b->x = g_bm_src[q][0] + dx * 0.75f; b->y = g_bm_src[q][1] + dy * 0.75f; b->z = g_bm_src[q][2] + dz * 0.75f; b->vz = 0.5f + frand() * 0.5f; b->age = 0.0f; b->life = 1.0f + frand(); }
+}
+static void beam_tex_init(void) {      /* 8 x 32: soft across, brighter in the middle along; four brightness steps (the shader ignores alpha, so a streak fades by stepping down and narrowing) */
+    enum { W_ = 8, H_ = 32 }; static uint8_t px[W_ * H_ * 4];
+    for (int lv = 0; lv < 4; lv++) {
+        float lvk = 0.25f * (float)(lv + 1);
+        for (int y = 0; y < H_; y++) for (int x = 0; x < W_; x++) {
+            float u = ((float)x - (W_ - 1) * 0.5f) / ((W_ - 1) * 0.5f), v = (float)y / (H_ - 1), a = powf(1.0f - fabsf(u), 1.6f) * powf(sinf(3.14159f * v), 0.8f) * 0.55f * lvk; uint8_t *q = px + (y * W_ + x) * 4;
+            q[0] = (uint8_t)(255.0f * a); q[1] = (uint8_t)(228.0f * a); q[2] = (uint8_t)(172.0f * a); q[3] = 255;
+        }
+        glGenTextures(1, &lbmTex[lv]); glBindTexture(GL_TEXTURE_2D, lbmTex[lv]); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W_, H_, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    g_bm_ready = 1; maplog("light beams: texture made%s%s", "", "");
+}
 static void fire_update(float dt) {
-    g_fire_dt = dt; g_glow_t += dt; for (int i = 0; i < GLOW_MAX; i++) if (g_gl[i].life > 0.0f) g_gl[i].life -= dt;
-    for (int i = 0; i < g_nlpan; i++) if (fabsf(g_lpan[i][0] - g_plx) + fabsf(g_lpan[i][1] - g_ply) <= 25.0f) { glow_add_c(g_lpan[i][0], g_lpan[i][1], g_lpan[i][2], g_lpan[i][3], 0); if (g_lpan[i][4] > 0.5f) { glow_add_c(g_lpan[i][0] + g_lpan[i][5] * 0.8f, g_lpan[i][1] + g_lpan[i][6] * 0.8f, g_lpan[i][2], g_lpan[i][3], 0); glow_add_c(g_lpan[i][0] - g_lpan[i][5] * 0.8f, g_lpan[i][1] - g_lpan[i][6] * 0.8f, g_lpan[i][2], g_lpan[i][3], 0); } }      // window_glow: a halo on each side of the pane, so the wall never hides it from either side      // two stacked halos = brighter      // lamp_panel: warm orange
+    beam_update(dt); g_fire_dt = dt; g_glow_t += dt; for (int i = 0; i < GLOW_MAX; i++) if (g_gl[i].life > 0.0f) g_gl[i].life -= dt;
+    { int fla_ = fl_active(); if (fla_) { fl_prep(); for (int k = 0; k < g_fl_n; k++) if (fabsf(g_fl[k][0] - g_plx) + fabsf(g_fl[k][1] - g_ply) <= 25.0f) glow_add_w(g_fl[k][0], g_fl[k][1], g_fl[k][2] + 0.3f, g_fl_src[k] >= 0 ? g_lpan[g_fl_src[k]][3] : 2.2f, 0); }      /* floor_lamps: each glow sits inside its lantern and is not pulled toward the camera, so it stays put when the view turns */
+    for (int i = 0; i < g_nlpan; i++) if (fabsf(g_lpan[i][0] - g_plx) + fabsf(g_lpan[i][1] - g_ply) <= 25.0f) { if (fla_ && i < LPAN_MAX && g_fl_pan[i] >= 0) continue;      /* floor_lamps: the glow sits inside the lantern and is not pulled toward the camera, so it stays put when the view turns */
+        glow_add_c(g_lpan[i][0], g_lpan[i][1], g_lpan[i][2], g_lpan[i][3], 0); if (g_lpan[i][4] > 0.5f) { glow_add_c(g_lpan[i][0] + g_lpan[i][5] * 0.8f, g_lpan[i][1] + g_lpan[i][6] * 0.8f, g_lpan[i][2], g_lpan[i][3], 0); glow_add_c(g_lpan[i][0] - g_lpan[i][5] * 0.8f, g_lpan[i][1] - g_lpan[i][6] * 0.8f, g_lpan[i][2], g_lpan[i][3], 0); } } }      // window_glow: a halo on each side of the pane, so the wall never hides it from either side      // two stacked halos = brighter      // lamp_panel: warm orange
     for (int i = 0; i < nPicks; i++) if (!picks[i].taken && fabsf(picks[i].x - g_plx) + fabsf(picks[i].y - g_ply) <= 22.0f) { glow_add_c(picks[i].x, picks[i].y, picks[i].z + 0.58f, 0.5f, 2); if (frand() < 2.6f * dt) soul_ember(picks[i].x, picks[i].y, picks[i].z + 0.5f); }      // item_soul: a faint white glow and an ember now and then
     if (g_drop.active && !strcasecmp(g_drop.map, cur_map) && fabsf(g_drop.x - g_plx) + fabsf(g_drop.y - g_ply) <= 40.0f) {      // echo_soul: a puddle of blood under it (kept alive while it waits) and a red ember now and then
         static float pt_ = 0.0f; pt_ -= dt; if (pt_ <= 0.0f) { pt_ = 1.0f; int have = 0; for (int i = 0; i < SPL_MAX; i++) if (g_spl[i].size > 0.0f && g_spl[i].maxage > 500.0f && fabsf(g_spl[i].x - g_drop.x) < 0.05f && fabsf(g_spl[i].y - g_drop.y) < 0.05f) have = 1; if (!have) blood_splat_long(g_drop.x, g_drop.y, g_drop.z, 1.3f); }
@@ -10638,6 +10881,14 @@ static int lit_gather(float ex, float ey, float ez) {
     }
     return n;
 }
+static void beam_draw(const PS1Shader *sh, const float *pv, float fx, float fy) {      /* light_beams: called with additive blending on and depth writes off */
+    if (g_bm_off > 0) return; int any_ = 0; for (int i = 0; i < BM_MAX; i++) if (g_bm[i].life > 0.0f) { any_ = 1; break; } if (!any_) return;
+    if (!g_bm_ready) beam_tex_init();
+    float m[16], wvp[16];
+    for (int i = 0; i < BM_MAX; i++) { const BeamP *b = &g_bm[i]; if (b->life <= 0.0f) continue;
+        float a = bm_alpha(b->age / b->life); int lv = (int)(a * 4.0f + 0.5f) - 1; if (lv < 0) continue; if (lv > 3) lv = 3;
+        glBindTexture(GL_TEXTURE_2D, lbmTex[lv]); lamp_matrix(m, b->x, b->y, b->z, 0.07f * (0.6f + 0.4f * a), 0.75f, fx, fy); mat_mul(wvp, pv, m); glUniformMatrix4fv(sh->wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6); }
+}
 static void fire_draw(const PS1Shader *sh, const float *pv, float fx, float fy) {
     int any = 0; for (int i = 0; i < FP_MAX; i++) if (g_fp[i].life > 0.0f) { any = 1; break; }
     for (int i = 0; i < GLOW_MAX && !any; i++) if (g_gl[i].life > 0.0f) any = 1;
@@ -10675,6 +10926,7 @@ static void fire_draw(const PS1Shader *sh, const float *pv, float fx, float fy) 
         glBindTexture(GL_TEXTURE_2D, glowTexR); lamp_matrix(m, g_drop.x, g_drop.y, zb_ + 0.05f, 1.5f * (0.9f + 0.1f * fl), 1.5f * (0.9f + 0.1f * fl), fx, fy); mat_mul(wvp, pv, m); glUniformMatrix4fv(sh->wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6);
         glBindTexture(GL_TEXTURE_2D, soulTexR); lamp_matrix(m, g_drop.x, g_drop.y, zb_, 0.24f * (2.0f - fl), 0.42f * fl, fx, fy); mat_mul(wvp, pv, m); glUniformMatrix4fv(sh->wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6);
     }
+    beam_draw(sh, pv, fx, fy);
     if (!bl_) glDisable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE); glUniform1f(sh->alphaCut, 0.33f);
     for (int pass = 0; pass < 6; pass++) {      // flame_v2: 0-2 flame young / middle / old, 3 spark, 4 ember, 5 white ember (item souls)
@@ -10887,9 +11139,32 @@ static float msg_hide_end(int a) {      // messenger_sink: the Hide animation si
     float t = (float)(best + 1) / A->fps; float L = (float)A->nf / A->fps; { char t_[80]; snprintf(t_, sizeof t_, "frame %d of %d, %.2f s", best, (int)A->nf, t); maplog("messenger_sink: lowest at %s%s", t_, ""); }
     return t < L ? t : 0.0f;
 }
+static int g_sab_board, g_yh0_board;      /* (defined with yh_add_part) */
+static int torch_fear_off(void) { static int v_ = -1; if (v_ < 0) v_ = fopen_exists("ux0:data/bbpsx/no_torchfear.txt") ? 1 : 0; return v_; }      /* (no_torchfear.txt: beasts ignore the torch) */
+static int g_trch_anim = -1;      /* torch_swing: HunterTrch_Atk1 (hunter_anims.bin), the slow torch swing on L1 */
+static void torch_hit_fx(void) {      /* torch_swing: the flame bursts on what it hits; a beast is driven back */
+    for (int k = 0; k < 4; k++) ember_spawn(EN.p.x + (frand() - 0.5f) * 0.4f, EN.p.y + (frand() - 0.5f) * 0.4f, EN.p.z + 0.8f + frand() * 0.6f, 0.3f);
+    glow_add(EN.p.x, EN.p.y, EN.p.z + 1.0f, 1.4f);
+    if (EN_BEAST(EN.type) && EN.type != 4 && EN.state != E_DEAD && EN.hp > 0.0f) { float ex = EN.p.x - g_plx, ey = EN.p.y - g_ply, dd = sqrtf(ex * ex + ey * ey); if (dd > 0.01f) { EN.vx = ex / dd * 4.5f; EN.vy = ey / dd * 4.5f; } EN.state = E_HURT; EN.st = 0.0f; EN.sdur = 0.6f; }
+}
+static int g_pl_torch;      /* torch_fear: the Hunter holds a lit torch (set each frame): beasts keep their distance and hardly dare to strike; bosses do not care */
+static int g_visc_kill = 0, g_hit_break = 0;      /* guard_break: g_hit_break = this frame's swing is a heavy / charged / transform attack */      /* yh_anims: 1 while a visceral attack is landing (the visceral fall plays instead of an ordinary death) */
+static void yh_extra_anims(void) {      /* yh_anims: the Yharnamites played one flinch, one stagger and one fall for everything. Every Yhnmt animation that looks like a flinch (up to 6), a stagger or a death fall is picked up too; all the names are written to the maplog once */
+    EN.a_vdeath = EN.a_death; int gbk_ = -1;
+    for (uint32_t i = 0; i < H.nA; i++) { const char *n = H.anim[i].name; if (!ci_has(n, "yhnmt")) continue;
+        if (ci_has(n, "visc")) continue;
+        if (ci_has(n, "guardbreak")) { if (gbk_ < 0) gbk_ = (int)i; continue; }
+        if (ci_has(n, "impact") && EN.n_imp < 2) { EN.a_imp[EN.n_imp++] = (int)i; continue; }      /* (the blocked-hit flinches are kept apart from the ordinary ones) */
+        if ((ci_has(n, "hurt") || ci_has(n, "damage") || ci_has(n, "hitreact") || ci_has(n, "impact")) && !ci_has(n, "death") && !ci_has(n, "burn") && EN.n_hurt < 6) { int dup = 0; for (int k = 0; k < EN.n_hurt; k++) if (EN.a_hurt[k] == (int)i) dup = 1; if (!dup) EN.a_hurt[EN.n_hurt++] = (int)i; }
+        else if (EN.a_stag < 0 && (ci_has(n, "stagger") || ci_has(n, "stun") || ci_has(n, "counter") || ci_has(n, "stumble") || ci_has(n, "recoil") || ci_has(n, "knock") || ci_has(n, "daze"))) EN.a_stag = (int)i;
+        else if (ci_has(n, "death") && !ci_has(n, "burn") && EN.n_dalt < 6) EN.a_dalt[EN.n_dalt++] = (int)i; }
+    if (gbk_ >= 0 && (EN.type == 9 || (EN.type == 8 && g_sab_board) || (EN.type == 0 && g_yh0_board))) EN.a_stag = gbk_;      /* guard_break: the board and shield men have their guard broken when they are staggered (a parry or a shot) */
+    { static int lg_ = 0; if (!lg_) { lg_ = 1; char nm[400] = ""; for (uint32_t i = 0; i < H.nA && strlen(nm) < 360; i++) if (ci_has(H.anim[i].name, "yhnmt")) { strcat(nm, H.anim[i].name + (ci_has(H.anim[i].name, "yhnmt_") ? 6 : 0)); strcat(nm, " "); } { char t_[460]; snprintf(t_, sizeof t_, "yharnamite anims: %s", nm); maplog("%s%s", t_, ""); }
+        char t2_[160]; snprintf(t2_, sizeof t2_, "yharnamite picks: %d flinches, stagger %d, %d death falls, visceral fall %d", EN.n_hurt, EN.a_stag, EN.n_dalt, EN.a_vdeath); maplog("%s%s", t2_, ""); } }
+}
 static void enemy_init_anims(int type) {                  // call with CUR == &ENEMY
     EN.type = type;
-    EN.n_atk = 0; EN.n_hurt = 0;
+    EN.n_atk = 0; EN.n_hurt = 0; EN.a_stag = -1; EN.a_vdeath = -1; EN.n_dalt = 0; EN.n_imp = 0;
     EN.hp_max = ENEMY_HP; EN.aggro = ENEMY_AGGRO; EN.reach = ENEMY_REACH; EN.dmg = ENEMY_DMG; EN.cz = 1.2f; EN.bod = BODY_RADIUS; EN.hrad = 0.45f; EN.zlo = 0.25f; EN.zhi = 1.45f;
     EN.stop = 1.5f; EN.atk_rate = 1.0f; EN.loco_rate = 1.0f; EN.yaw_off = 0.0f; EN.cfg_always_run = 0;
     if (EN_NPC(type)) {      // eileen_npc / arena_scene: arms crossed (Eileen) or idling (Henryk), never aggressive
@@ -11028,6 +11303,7 @@ static void enemy_init_anims(int type) {                  // call with CUR == &E
             if (real > 0.05f) { EN.loco_rate = CROW_SPEED / real; if (EN.loco_rate > 3.0f) EN.loco_rate = 3.0f; if (EN.loco_rate < 1.0f) EN.loco_rate = 1.0f; }
         }
     }
+    if (EN.type == 0 || (EN.type >= 8 && EN.type <= 11)) yh_extra_anims();
 }
 
 // (re)spawn enemy `slot` on open floor 4-11 m from (px,py,pz) with a clear line to it, away from the other enemies
@@ -11086,7 +11362,7 @@ static void enemy_stagger(void) {
     if (EN.type == 4) { boss_stagger(); return; }
     EN.visc_used = 0;
     EN.state = E_HURT; EN.stagger = 1; EN.st = 0.0f; EN.sdur = STAGGER_TIME; EN.vx = EN.vy = 0.0f; EN.hits = 0;
-    en_play(EN.type == 5 && g_were_counter >= 0 ? g_were_counter : (EN.n_hurt ? EN.a_hurt[0] : -1), 0.06f, 1);
+    en_play(EN.type == 5 && g_were_counter >= 0 ? g_were_counter : (EN.a_stag >= 0 ? EN.a_stag : (EN.n_hurt ? EN.a_hurt[0] : -1)), 0.06f, 1);
 }
 // the player's cleaver connected
 #define NIGHT2_HP 1.6f      /* night_two: after Gascoigne the ordinary enemies take 60% more to kill... */
@@ -11136,6 +11412,16 @@ static void enemy_hurt(float dmg) {
     if (!g_blood_gun) stain_add(5 + (dmg > 60.0f ? 3 : 0) + (EN.hp - dmg <= 0.0f ? 3 : 0), 0.35f, 1.45f);
     if (!g_fire_dot) blood_hit(EN.p.x, EN.p.y, EN.p.z + (EN.zlo + EN.zhi) * 0.5f, g_plx, g_ply, dmg, EN.type == 1 || EN.type == 2 ? 0.5f : (EN.type == 4 ? 1.4f : 1.0f));
     if (EN.type == 4) { boss_hurt(dmg); return; }
+    if ((EN.type == 9 || (EN.type == 8 && g_sab_board) || (EN.type == 0 && g_yh0_board)) && EN.n_imp > 0 && !EN.stagger && EN.state != E_ATTACK && !g_visc_kill && !g_fire_dot && !g_blood_gun) {      /* (the sabre men block too once they carry the board) */      /* (only yh_shield.bin, the man with the broken wooden board: yh_board.bin is in fact the sabre man, who does not block) */      /* guard_break: the board and shield men block what comes at their front; charged, heavy and transform attacks knock the board aside (a stagger with GuardBreak); from the side or behind nothing is blocked */
+        float ba_ = atan2f(g_ply - EN.p.y, g_plx - EN.p.x) - EN.face; while (ba_ > 3.14159265f) ba_ -= 6.28318531f; while (ba_ < -3.14159265f) ba_ += 6.28318531f;
+        if (fabsf(ba_) < 1.1f) {
+            static float gacc_[MAX_ENEMIES], gtl_[MAX_ENEMIES]; int gi_ = (int)(ECUR - ENS); if (gi_ < 0 || gi_ >= MAX_ENEMIES) gi_ = 0;      /* guard_buildup: every blocked blow wears the guard down by its own damage (heavier weapons sooner); it recovers if you stop for 4 s */
+            if (g_glow_t - gtl_[gi_] > 4.0f || g_glow_t < gtl_[gi_]) gacc_[gi_] = 0.0f; gtl_[gi_] = g_glow_t; gacc_[gi_] += dmg;
+            if (g_hit_break || gacc_[gi_] >= EN.hp_max * 0.6f) { gacc_[gi_] = 0.0f; enemy_stagger(); maplog(g_hit_break ? "guard break%s%s" : "guard break (worn down)%s%s", "", ""); }
+            else if (EN.hp - dmg * 0.1f > 0.0f) { EN.hp -= dmg * 0.1f; EN.dmg_sum += (int)(dmg * 0.1f + 0.5f); EN.dmg_t = 3.0f; EN.vx = EN.vy = 0.0f; EN.state = E_HURT; EN.st = 0.0f; EN.sdur = 0.4f; en_play(EN.a_imp[EN.next_hurt++ % EN.n_imp], 0.05f, 1); return; }
+            else dmg *= 0.1f;      /* the chip that finishes him: he falls like from any other blow (before, chip damage stopped at 1 health, so a guarding man could not be killed) */
+        }
+    }
     if (EN.stagger && EN.hp - dmg > 0.0f) { EN.hp -= dmg; EN.dmg_sum += (int)(dmg + 0.5f); EN.dmg_t = 3.0f; return; }   // staggered: hits don't break the opening
     if (EN.hp - dmg > 0.0f) {          // no_stunlock: nobody can be interrupted again for a moment after being staggered (the giant pig is never interrupted mid-attack and recovers slower)
         if (EN.stag_cd > 0.0f || (EN.type == 15 && EN.state == E_ATTACK)) { EN.hp -= dmg; EN.dmg_sum += (int)(dmg + 0.5f); EN.dmg_t = 3.0f; return; }
@@ -11144,6 +11430,7 @@ static void enemy_hurt(float dmg) {
     EN.hp -= dmg; EN.dmg_sum += (int)(dmg + 0.5f); EN.dmg_t = 3.0f;
     EN.vx = EN.vy = 0.0f; EN.hits = 0;
     if (EN.hp <= 0.0f) {
+        if (EN.n_dalt > 0) EN.a_death = (g_visc_kill && EN.a_vdeath >= 0) ? EN.a_vdeath : EN.a_dalt[(int)(frand() * EN.n_dalt) % EN.n_dalt];      /* yh_anims: a visceral kill falls the visceral way, anything else one of the other falls */
         EN.state = E_DEAD; EN.st = 0.0f; EN.sdur = en_len(EN.a_death); snd_play_at((EN.type == 1 || EN.type == 6) ? S_RAT_DEATH : (EN.type == 2 ? S_CROW_DEATH : (EN_BEAST(EN.type) ? S_CB_HOWL : S_ENEMY_DEATH)), EN.p.x, EN.p.y, EN_BEAST(EN.type) ? 0.9f : 1.0f);
         { int v = echo_value(EN.type); if (night2_on()) v = (int)(v * NIGHT2_ECHO); if (hard_on()) v = (int)(v * tier_echo()); if (g_ng > 0) v = (int)(v * ng_hpm()); g_echoes += v; if (g_echo_gain_t <= 0.0f) g_echo_gain = 0; g_echo_gain += v; g_echo_gain_t = 2.5f; }     // blood echoes
         int d_bul = 0, d_vial = 0; const char *d_key = NULL, *d_lab = NULL;      // enemy_drops: collected here, then laid on the floor below
@@ -11264,11 +11551,74 @@ static void eil_dodge(int a, float face_set, float maxlen) {      // eileen_duel
     EN.vx = (cosf(EN.face) * tx - sinf(EN.face) * ty) / EN.sdur; EN.vy = (sinf(EN.face) * tx + cosf(EN.face) * ty) / EN.sdur;
     EN.state = E_ATTACK; EN.dl_dodge = 1; EN.st = 0.0f; EN.hits = 0; en_play(a, 0.08f, 1);
 }
+/* npc_hunter: the original NPC hunter AI (AICon_NPCHunter, S_NPCTactics, S_NPCEventData) for Eileen and Henryk: a blood vial once at half health, a second, fiercer way of fighting below 30 %, combos of two or three blows, and now and then a charged blow. no_npc_tactics.txt switches it all off. */
+static int g_du_combo[MAX_ENEMIES], g_du_vial[MAX_ENEMIES], g_du_tac2[MAX_ENEMIES], g_du_pend[MAX_ENEMIES], g_du_ach = -2, g_du_ahl = -2, g_du_off = -1; static float g_du_heal[MAX_ENEMIES], g_du_hlen[MAX_ENEMIES];
+static int g_du_chg[MAX_ENEMIES], g_du_gun[MAX_ENEMIES], g_du_form[MAX_ENEMIES], g_du_agun = -2; static float g_du_ft[MAX_ENEMIES], g_du_r0[MAX_ENEMIES], g_du_gcd[MAX_ENEMIES];      /* the blow now is charged / a blunderbuss shot; Henryk's saw cleaver form (1 = unfolded) and how long it stays; his reach in the folded form; time until the next shot */
+static int du_on(void) { if (g_du_off < 0) g_du_off = fopen_exists("ux0:data/bbpsx/no_npc_tactics.txt") ? 1 : 0; return !g_du_off; }
+static int du_i(void) { int i = (int)(ECUR - ENS); return (i >= 0 && i < MAX_ENEMIES) ? i : 0; }
+static const void *g_du_key[MAX_ENEMIES]; static int g_du_cach[MAX_ENEMIES], g_du_cahl[MAX_ENEMIES], g_du_cgun[MAX_ENEMIES];      /* npc_anims: per enemy slot, found in THAT enemy's own model (each NPC hunter model has its own list) */
+static void du_anims(void) {
+    int s_ = du_i();
+    if (g_du_key[s_] != (const void *)ENEMY.anim) {      /* first use for this enemy (or the slot now holds another model): look them up in its own animations */
+        Char *sv_ = CUR; CUR = &ENEMY;      /* (the hunter_* lookups work on CUR: during the fight it is the player's Hunter, whose list is different) */
+        int ach = -1, ahl = -1, agun;
+        for (uint32_t i = 0; i < H.nA && ach < 0; i++) { const char *nm = H.anim[i].name; if (ci_has(nm, "Charge") && ci_has(nm, "BoM") && !ci_has(nm, "Trans") && !ci_has(nm, "Start") && !ci_has(nm, "Loop")) ach = (int)i; }
+        for (uint32_t i = 0; i < H.nA && ach < 0; i++) { const char *nm = H.anim[i].name; if (ci_has(nm, "Charge") && (ci_has(nm, "Attack") || ci_has(nm, "Atk")) && !ci_has(nm, "Trans") && !ci_has(nm, "Start") && !ci_has(nm, "Loop")) ach = (int)i; }
+        agun = hunter_anim_pick("ShootBlunder", NULL); if (agun < 0) agun = hunter_anim_pick("ShootPistol", NULL); if (agun < 0) agun = hunter_anim_pick("Shoot", NULL);
+        { const char *hn[] = { "Heal", "BloodVial", "Vial", "Drink", "UseItem", "Item", "Consume", "Injection" }; for (unsigned k = 0; ahl < 0 && k < sizeof hn / sizeof *hn; k++) ahl = hunter_anim_pick(hn[k], NULL); }
+        { char t_[220]; snprintf(t_, sizeof t_, "npc hunter (type %d, %u anims): charged blow %s, blood vial %s, blunderbuss %s", EN.type, (unsigned)H.nA, ach >= 0 ? H.anim[ach].name : "none", ahl >= 0 ? H.anim[ahl].name : "none (stands still)", agun >= 0 ? H.anim[agun].name : "none (no shots)"); maplog("%s%s", t_, ""); }
+        CUR = sv_;
+        g_du_key[s_] = (const void *)ENEMY.anim; g_du_cach[s_] = ach; g_du_cahl[s_] = ahl; g_du_cgun[s_] = agun;
+    }
+    g_du_ach = g_du_cach[s_]; g_du_ahl = g_du_cahl[s_]; g_du_agun = g_du_cgun[s_];
+    if (g_du_ach >= (int)ENEMY.nA) g_du_ach = -1; if (g_du_ahl >= (int)ENEMY.nA) g_du_ahl = -1; if (g_du_agun >= (int)ENEMY.nA) g_du_agun = -1;      /* (never past the end of its list) */
+}
+static int du_pick(int a) {      /* npc_hunter: called as a dueller starts a blow: maybe a charged blow instead, and how many more blows follow it */
+    if (!du_on()) return a; du_anims(); int i = du_i(), t2 = g_du_tac2[i];
+    g_du_gun[i] = 0; g_du_chg[i] = 0;
+    if (g_du_ach >= 0 && frand() < (t2 ? 0.22f : 0.10f)) { g_du_combo[i] = 0; g_du_chg[i] = 1; return g_du_ach; }
+    g_du_combo[i] = t2 ? 1 + (frand() < 0.5f ? 1 : 0) : (frand() < 0.45f ? 1 : 0); return a;
+}
+static int du_chain(float dist) {      /* npc_hunter: a blow has finished: the next one of the combo follows straight on while you are still in reach */
+    if (!du_on()) return 0; int i = du_i(); if (g_du_combo[i] <= 0 || EN.n_atk <= 0 || dist > EN.reach * 1.3f) { g_du_combo[i] = 0; return 0; }
+    g_du_combo[i]--; g_du_chg[i] = 0; g_du_gun[i] = 0; int a = EN.a_atk[(int)(frand() * EN.n_atk) % EN.n_atk];
+    EN.sdur = en_len(a) / EN.atk_rate; if (EN.sdur < 0.4f) EN.sdur = 0.4f; if (EN.sdur > 3.0f) EN.sdur = 3.0f;
+    float tx = ENEMY.anim[a].tx, ty = ENEMY.anim[a].ty, tl = sqrtf(tx * tx + ty * ty); if (tl > 2.5f) { tx *= 2.5f / tl; ty *= 2.5f / tl; }
+    EN.vx = (cosf(EN.face) * tx - sinf(EN.face) * ty) / EN.sdur; EN.vy = (sinf(EN.face) * tx + cosf(EN.face) * ty) / EN.sdur;
+    EN.st = 0.0f; EN.hits = 0; EN.dl_dodge = 0; snd_play_at(S_ENEMY_SWING, EN.p.x, EN.p.y, 0.9f); en_play(a, 0.10f, 1); return 1;
+}
+static int du_events(float dt, float *mx, float *my) {      /* npc_hunter: the health events; returns 1 while she (or he) is busy drinking */
+    if (!du_on()) return 0; du_anims(); int i = du_i();
+    if (EN.hp >= EN.hp_max * 0.99f) { g_du_vial[i] = 0; g_du_tac2[i] = 0; g_du_pend[i] = 0; g_du_heal[i] = 0.0f; }      /* (back to full: a new fight) */
+    if (g_du_heal[i] > 0.0f) {
+        float before = g_du_heal[i]; g_du_heal[i] -= dt; *mx = 0.0f; *my = 0.0f; turn_to(&EN.face, atan2f(g_ply - EN.p.y, g_plx - EN.p.x), 3.0f * dt);
+        if (before > g_du_hlen[i] * 0.5f && g_du_heal[i] <= g_du_hlen[i] * 0.5f) { EN.hp += EN.hp_max * 0.35f; if (EN.hp > EN.hp_max) EN.hp = EN.hp_max; snd_play_at(S_DRINK, EN.p.x, EN.p.y, 1.0f); maplog("npc hunter: drank a blood vial%s%s", "", ""); }
+        en_play(g_du_ahl >= 0 ? g_du_ahl : (EN.a_fight >= 0 ? EN.a_fight : EN.a_idle), ANIM_BLEND, 0); return 1;
+    }
+    if (g_du_pend[i]) { g_du_pend[i] = 0; g_du_hlen[i] = g_du_ahl >= 0 ? en_len(g_du_ahl) : 1.4f; if (g_du_hlen[i] < 0.8f) g_du_hlen[i] = 0.8f; if (g_du_hlen[i] > 2.5f) g_du_hlen[i] = 2.5f; g_du_heal[i] = g_du_hlen[i]; return 1; }
+    if (!g_du_vial[i] && EN.hp > 0.0f && EN.hp < EN.hp_max * 0.5f) { g_du_vial[i] = 1; g_du_pend[i] = 1; eil_dodge(EN.a_stepB >= 0 ? EN.a_stepB : EN.a_roll, EN.face, 1.0f); return 1; }      /* UseBloodVial at half health: a step back first, then the drink */
+    if (!g_du_tac2[i] && EN.hp > 0.0f && EN.hp < EN.hp_max * 0.3f) { g_du_tac2[i] = 1; maplog("npc hunter: second tactics (fiercer)%s%s", "", ""); }      /* SwitchToSecondaryTactics */
+    return 0;
+}
+static int du_shoot(float want) {      /* npc_hunter: a blunderbuss shot from range (the NPC hunter's left hand): it stops, aims, fires; a spread of shot that staggers you if it catches you mid-swing */
+    int i = du_i(); if (!du_on()) return 0; du_anims(); if (g_du_agun < 0 || g_du_gcd[i] > 0.0f) return 0;
+    g_du_gun[i] = 1; g_du_chg[i] = 0; g_du_combo[i] = 0; g_du_gcd[i] = g_du_tac2[i] ? 3.0f : 5.0f; EN.face = want;
+    EN.sdur = en_len(g_du_agun); if (EN.sdur < 0.6f) EN.sdur = 0.6f; if (EN.sdur > 1.6f) EN.sdur = 1.6f;
+    EN.vx = EN.vy = 0.0f; EN.state = E_ATTACK; EN.st = 0.0f; EN.hits = 0; EN.dl_dodge = 0; en_play(g_du_agun, 0.1f, 1); return 1;
+}
+static void du_form(float dt, float dist) {      /* npc_hunter: Henryk's saw cleaver: unfolded (longer reach, heavier blows, a little slower) or folded (quick); he keeps a form for a while, unfolds from range and when fiercer, folds up close */
+    int i = du_i(); if (EN.type != 20 || !du_on()) return; if (g_du_r0[i] <= 0.0f) g_du_r0[i] = EN.reach;
+    if (g_du_ft[i] > 0.0f) g_du_ft[i] -= dt;
+    if (g_du_ft[i] <= 0.0f) { int nf = g_du_tac2[i] ? (frand() < 0.75f) : (dist > 3.2f ? frand() < 0.6f : frand() < 0.25f); if (nf != g_du_form[i]) { g_du_form[i] = nf; maplog(nf ? "npc hunter: saw cleaver unfolded%s%s" : "npc hunter: saw cleaver folded%s%s", "", ""); } g_du_ft[i] = 4.0f + frand() * 3.0f; }
+    EN.reach = g_du_r0[i] * (g_du_form[i] ? 1.35f : 1.0f);
+}
 static void eileen_duel(float dt, float dist, float want, float *mx, float *my) {      // eileen_duel: she keeps her distance, circles you with sidesteps, rolls from your swings, and darts in to strike
     float side = (frand() < 0.5f) ? 1.0f : -1.0f, half = 1.5708f;
     turn_to(&EN.face, want, 9.0f * dt);
     if (EN.dl_t > 0.0f) EN.dl_t -= dt;
     if (EN.dl_cd > 0.0f) EN.dl_cd -= dt;
+    if (du_events(dt, mx, my)) return;      /* npc_hunter */
+    du_form(dt, dist); if (g_du_gcd[du_i()] > 0.0f) g_du_gcd[du_i()] -= dt;
     if (g_pl_windup && !EN.ally && dist < 5.0f && EN.dl_cd <= 0.0f && frand() < 5.0f * dt) {      // you swing: she rolls out of it, mostly sideways (eil_move: quicker to react, rolls again sooner)
         EN.dl_cd = 0.9f; EN.dl_mode = 0;
         if (frand() < 0.7f) eil_dodge(EN.a_roll, want + side * half, 1.1f); else eil_dodge(EN.a_roll, want + 3.14159f, 1.1f);
@@ -11282,11 +11632,12 @@ static void eileen_duel(float dt, float dist, float want, float *mx, float *my) 
     }
     if (EN.dl_t <= 0.0f) {      // decide what to do next
         float r = frand(); EN.dl_t = 0.3f + frand() * 0.6f;
+        if (EN.type == 20 && !EN.ally && dist > 3.5f && dist < 9.0f && EN.cool <= 0.0f && frand() < (g_du_tac2[du_i()] ? 0.30f : 0.18f) && du_shoot(want)) return;      /* npc_hunter: the blunderbuss from range (Henryk only: Eileen never shoots) */
         if (dist < 2.8f) {
             if (EN.cool > 0.0f || r < 0.45f) { if (r < 0.2f) eil_dodge(EN.a_roll, want + 3.14159f, 1.1f); else eil_dodge(EN.a_stepB >= 0 ? EN.a_stepB : EN.a_roll, EN.face, 1.0f); }
         } else if (r < 0.22f) eil_dodge(EN.a_roll, want + side * half, 1.1f);      // eil_move: a roll round you, not only a step
         else if (r < 0.5f) eil_dodge(side > 0.0f ? EN.a_stepL : EN.a_stepR, EN.face, 1.0f);      // circle you
-        else if (r < 0.85f && EN.cool > -1.0f && EN.cool <= 0.0f) { EN.dl_mode = 1; EN.dl_mt = 2.4f; }      // dart in
+        else if (r < (g_du_tac2[du_i()] ? 0.97f : 0.85f) && EN.cool > -1.0f && EN.cool <= 0.0f) { EN.dl_mode = 1; EN.dl_mt = 2.4f; }      // dart in (more often in the second tactics)
         if (EN.state == E_ATTACK) return;
     }
     if (dist > 5.8f) { *mx = cosf(EN.face) * EN.walk_v; *my = sinf(EN.face) * EN.walk_v; en_play(EN.a_walk >= 0 ? EN.a_walk : EN.a_idle, ANIM_BLEND, 0); }      // drift back toward the ring
@@ -11461,8 +11812,11 @@ static float enemy_update_core(float dt, const Player *pl, int invuln) {
             }
             en_play(run ? EN.a_run : (EN.a_walk >= 0 ? EN.a_walk : EN.a_idle), ANIM_BLEND, 0);
         } else { EN.ch_hold = 1; en_play((EN.type == 13 && g_spd_have && rl_map() && fabsf(ad) > 0.15f && EN.a_walk >= 0) ? EN.a_walk : EN.a_idle, ANIM_BLEND, 0); }      /* (a child turning on the spot walks its legs round) */
-        if (dist < ((EN.type == 13 && g_spd_have && rl_map()) ? 4.4f : EN.reach) && EN.cool <= 0.0f && fabsf(ad) < (EN_SHOOTER(EN.type) ? 0.25f : ((EN.type == 13 && g_spd_have && rl_map()) ? 0.9f : 0.6f)) && EN.n_atk > 0 && (!EN_SHOOTER(EN.type) || en_clear_shot(pl))) {
-            int a = EN.a_atk[(int)(frand() * EN.n_atk) % EN.n_atk];
+        int tfear_ = g_pl_torch && EN_BEAST(EN.type) && EN.type != 4 && !EN_DUEL(EN) && !EN.fixed && dist < 3.4f && fabsf(pl->z - EN.p.z) < 2.0f && !torch_fear_off();      /* torch_fear: a beast near your torch backs off to about 3.4 m, facing you, and only now and then dares to lunge (about once in two seconds when in reach) */
+        if (tfear_ && dist < 3.0f) { float aw_ = want + 3.14159265f; mx = cosf(aw_) * EN.walk_v * 0.75f; my = sinf(aw_) * EN.walk_v * 0.75f; en_play(EN.a_walk >= 0 ? EN.a_walk : EN.a_idle, ANIM_BLEND, 0); }
+        else if (tfear_) { mx = my = 0.0f; en_play(EN.a_idle, ANIM_BLEND, 0); }
+        if (!(tfear_ && frand() > 0.5f * dt) && dist < ((EN.type == 13 && g_spd_have && rl_map()) ? 4.4f : EN.reach) && EN.cool <= 0.0f && fabsf(ad) < (EN_SHOOTER(EN.type) ? 0.25f : ((EN.type == 13 && g_spd_have && rl_map()) ? 0.9f : 0.6f)) && EN.n_atk > 0 && (!EN_SHOOTER(EN.type) || en_clear_shot(pl))) {
+            int a = EN.a_atk[(int)(frand() * EN.n_atk) % EN.n_atk]; if (EN_DUEL(EN)) a = du_pick(a);      /* npc_hunter */
             EN.sdur = en_len(a) / EN.atk_rate; if (EN.sdur < 0.4f) EN.sdur = 0.4f; if (EN.sdur > 3.0f) EN.sdur = 3.0f;
             float tx = ENEMY.anim[a].tx, ty = ENEMY.anim[a].ty, tl = sqrtf(tx * tx + ty * ty);
             if (tl > 2.5f) { tx *= 2.5f / tl; ty *= 2.5f / tl; }
@@ -11491,7 +11845,11 @@ static float enemy_update_core(float dt, const Player *pl, int invuln) {
             } else mx = my = 0.0f;
         }
         int win = f >= 0.5f;                                            // 2-hit combos can connect once per half
-        if (EN_SHOOTER(EN.type)) {                                            // rifleman / wheelchair: one shot mid-animation, if the line is still clear
+        if (EN_DUEL(EN) && g_du_gun[du_i()]) {      /* npc_hunter: the blunderbuss goes off mid-animation: a wide spread (0.5 rad), up to 10 m, less damage than a blow, and it staggers you if it catches you swinging */
+            if (f > 0.45f && !(EN.hits & 1)) { EN.hits |= 1; snd_play_at(S_GUN, EN.p.x, EN.p.y, 1.0f); { float cf_ = cosf(EN.face), sf_ = sinf(EN.face); glow_add(EN.p.x + cf_ * 0.7f, EN.p.y + sf_ * 0.7f, EN.p.z + 1.3f, 1.6f); for (int k = 0; k < 3; k++) smoke_puff(EN.p.x + cf_ * 0.8f, EN.p.y + sf_ * 0.8f, EN.p.z + 1.3f, 0.3f); }
+                float a2 = want - EN.face; while (a2 > 3.14159265f) a2 -= 6.28318531f; while (a2 < -3.14159265f) a2 += 6.28318531f;
+                if (!invuln && fabsf(a2) < 0.5f && dist < 10.0f && en_clear_shot(pl)) { dmg = EN.dmg * 0.6f * (dist < 4.0f ? 1.3f : 1.0f) * night_dmg(); if (g_pl_windup && g_pstag_cd <= 0.0f) g_pl_stag_req = 1; } }
+        } else if (EN_SHOOTER(EN.type)) {                                            // rifleman / wheelchair: one shot mid-animation, if the line is still clear
             if (f > 0.5f && !(EN.hits & 1)) { EN.hits |= 1; snd_play_at(S_GUN, EN.p.x, EN.p.y, 0.9f); { float cf_ = cosf(EN.face), sf_ = sinf(EN.face); glow_add(EN.p.x + cf_ * 0.7f, EN.p.y + sf_ * 0.7f, EN.p.z + 1.3f, 1.3f); for (int k = 0; k < 2; k++) smoke_puff(EN.p.x + cf_ * 0.8f, EN.p.y + sf_ * 0.8f, EN.p.z + 1.3f, 0.25f); } float a2 = want - EN.face; while (a2 > 3.14159265f) a2 -= 6.28318531f; while (a2 < -3.14159265f) a2 += 6.28318531f; if (!invuln && fabsf(a2) < 0.35f && en_clear_shot(pl)) dmg = EN.dmg * night_dmg(); }
         } else if (EN.type != 0) {                                      // creatures bite / peck: one contact hit per attack, mid-animation
             if (f > (EN.type == 13 && g_spd_have && rl_map() ? 0.4f : 0.25f) && f < (EN.type == 13 && g_spd_have && rl_map() ? 0.75f : 0.8f) && !(EN.hits & 1) && dist < EN.reach + (EN.type == 13 && g_spd_have && rl_map() ? 0.8f : 0.4f) && fabsf(pl->z - EN.p.z) < 1.6f) { EN.hits |= 1; if (!invuln) { dmg = EN.dmg * night_dmg(); if (EN.type == 25) g_wl_grab_req = 1; } }
@@ -11500,8 +11858,11 @@ static float enemy_update_core(float dt, const Player *pl, int invuln) {
             char_blade(&ENEMY, EN.p.x, EN.p.y, EN.p.z, EN.face, A, B);
             if (blade_hits(A, B, pl->x, pl->y, pl->z, 0.35f)) { EN.hits |= 1 << win; if (!invuln) { dmg = EN.dmg * night_dmg(); if (EN.type == 1 && hard_tier() > 0 && g_pois_t <= 0.0f) { g_pois_build += 15.0f; if (g_pois_build > g_pcfg[0]) { g_pois_build = g_pcfg[0]; g_pois_t = g_pcfg[3]; snd_play(S_PLAYER_HURT, 0.7f); maplog("poisoned (rat bite)%s%s", "", ""); } } } }      /* rat_poison: each bite that lands adds 15 poison build-up in the blood moon */
         }
+        if (EN_DUEL(EN) && dmg > 0.0f && du_on() && !g_du_gun[du_i()]) dmg *= (g_du_chg[du_i()] ? 1.8f : 1.0f) * ((EN.type == 20 && g_du_form[du_i()]) ? 1.25f : 1.0f);      /* npc_hunter: a charged blow hits 1.8 times as hard; Henryk's unfolded cleaver 1.25 times */
         if (EN.st >= EN.sdur && EN.type == 13 && g_spd_have && rl_map()) { EN.state = E_HURT; EN.stagger = 0; EN.dl_mode = 9; EN.st = 0.0f; EN.sdur = 1.5f; EN.vx = EN.vy = 0.0f; EN.hits = 0; en_play(EN.n_hurt ? EN.a_hurt[0] : EN.a_idle, 0.08f, 1); break; }      /* rom_fight: the landing leaves it open (dl_mode 9: no hard head for this moment) */
-        if (EN.st >= EN.sdur) { EN.state = E_CHASE; EN.dl_t = 0.0f; EN.cool = EN_DUEL(EN) ? 0.5f + frand() * 0.7f : EN.type == 7 ? 2.0f + frand() * 1.4f : (EN.type == 15 ? 1.8f + frand() * 1.2f : EN.type >= 5 ? 1.2f + frand() * 1.0f : 0.8f + frand() * 0.8f); }      // werewolf / troll walk in again between blows
+        if (EN.st >= EN.sdur && EN_DUEL(EN) && !EN.dl_dodge && !g_du_gun[du_i()] && du_chain(dist)) { }      /* npc_hunter: the combo goes on */
+        else if (EN.st >= EN.sdur && EN_DUEL(EN) && g_du_gun[du_i()]) { g_du_gun[du_i()] = 0; EN.state = E_CHASE; EN.dl_t = 0.0f; EN.cool = 0.3f + frand() * 0.4f; }      /* after a shot: straight back to the dance */
+        else if (EN.st >= EN.sdur) { EN.state = E_CHASE; EN.dl_t = 0.0f; EN.cool = EN_DUEL(EN) ? (g_du_tac2[du_i()] ? 0.25f + frand() * 0.4f : 0.5f + frand() * 0.7f) : EN.type == 7 ? 2.0f + frand() * 1.4f : (EN.type == 15 ? 1.8f + frand() * 1.2f : EN.type >= 5 ? 1.2f + frand() * 1.0f : 0.8f + frand() * 0.8f); }      // werewolf / troll walk in again between blows
         break; }
     case E_HURT:
         EN.st += dt;
@@ -11543,7 +11904,7 @@ static float enemy_update_core(float dt, const Player *pl, int invuln) {
         if (EN.type == 20 && ENEMY.hand >= 0 && ENEMY.nWA) {      /* henryk_xform: the saw cleaver unfolds when he swings and folds again afterwards, like the player's */
             int o_ = cwpick(&ENEMY, "open"), c_ = cwpick(&ENEMY, "closeidle"); if (c_ < 0) c_ = cwpick(&ENEMY, "closedidle");
             float dt_ = g_glow_t - EN.xf_t; if (dt_ < 0.0f || dt_ > 0.1f) dt_ = 0.033f; EN.xf_t = g_glow_t;
-            int want_ = (EN.hostile && EN.state == E_ATTACK) ? 1 : 0;
+            int want_ = du_on() && EN.hostile ? g_du_form[du_i()] : ((EN.hostile && EN.state == E_ATTACK) ? 1 : 0);      /* npc_hunter: the cleaver keeps the form he has chosen */
             if (want_ != EN.xf_dir) { EN.xf_dir = want_; if (g_snd_nv[S_W_CLEAV_XFORM]) snd_play_at(S_W_CLEAV_XFORM, EN.p.x, EN.p.y, 0.7f); }
             EN.xf += (want_ ? 1.0f : -1.0f) * dt_ / 0.3f; if (EN.xf < 0.0f) EN.xf = 0.0f; if (EN.xf > 1.0f) EN.xf = 1.0f;
             if (o_ >= 0 && EN.xf > 0.0f) weapon_sample(o_, weapon_len(o_) * EN.xf); else if (c_ >= 0) weapon_sample(c_, 0.0f); else ENEMY.wset = 0;
@@ -11616,7 +11977,7 @@ static int g_gh_torch;      // gh_torch: Gehrman has lit a torch in his free han
 static int g_gb_healed, g_gb_gfail = -1, g_gb_bfa[2] = { -1, -1 }, g_gbt_done;      // gilbert_mech: the heal happened, his failed-grab / break-free attack animations, the bed has fallen
 static Char GEHC; static int gh_ok = 0, g_gh_spear = 0; static float g_gh_half = 1.0f;      // g_gh_spear: his weapon is the blood spear, unfolded only g_gh_half of the way      // gehrman_boss: his model (gehr.bin: his body, Gascoigne's hunter animations, axe and pistol)
 #define GH_ALIVE (!g_gh_dead || g_gh_redo)
-#define GH_READY ((g_gb_dead && !g_gb_redo) && g_gas_dead && !g_gas_redo && g_cb_dead && !g_cb_redo && ((g_story & 4) || g_rush))      /* he can be fought only when Gascoigne, the Cleric Beast and Gilbert are all dead */
+#define GH_READY ((g_gb_dead && !g_gb_redo) && g_gas_dead && !g_gas_redo && g_cb_dead && !g_cb_redo && ((g_story & 4) || (g_rush && g_rush_i >= 5)))      /* in a boss rush he is the sixth fight, so not before the Amygdala; he can be fought only when Gascoigne, the Cleric Beast and Gilbert are all dead */
 static int ng_bosses(void) { int rom_ = (g_story & 4) != 0; /* Rom is a boss of the count now (the blood moon: she is dead) */ return rom_ + (g_rush ? (g_rs[0] != 0) + (g_rs[1] != 0) + (g_rs[2] != 0) + (g_rs[3] != 0) : (g_gas_dead != 0) + (g_cb_dead != 0) + (g_gb_dead != 0) + (g_gh_dead != 0)); }      /* boss rush kills do not count */      // new game plus needs all four defeated at least once this playthrough
 #define GH_HP 1500.0f
 static float gh_dfrac(void) { static float v_ = -1.0f; if (v_ < 0.0f) { v_ = 0.6f; FILE *f_ = fopen("ux0:data/bbpsx/gh_death.txt", "r"); if (f_) { float a_; if (fscanf(f_, "%f", &a_) == 1 && a_ > 0.2f && a_ <= 1.0f) v_ = a_; fclose(f_); } } return v_; }      /* gh_death: his death is the visceraled animation, which ends with him getting up: it is held after this fraction of its length (gh_death.txt) */
@@ -11663,7 +12024,7 @@ static Panel g_pan[PAN_MAX]; static int g_npan, g_pan_sel, g_pe_mode;
 // The flames sit on the walls around the Dream's doors (not the garden gate), 4.5 m tall; with no doors found they fall back to a grid over the house's footprint. ux0:data/bbpsx/house_fire.txt ("x y z_low z_high" per line) replaces the built-in grid.
 static float g_ghg[5]; static int g_ghg_ok;      // (declared again further down: the garden gate's position)
 static float g_dream_day = 0.0f;      // dream_day: 1 = the Hunter's Dream before the house burns (a brighter, calmer look), 0 = the usual gloom; eased over a few seconds
-static int g_hfire; static float g_hf[48][4]; static int g_nhf = -1; static float g_rf[40][3]; static int g_nrf;      // g_rf: points on the roof where embers lift off
+static float g_hf[48][4]; static float g_rf[40][3]; static int g_nrf;      // g_rf: points on the roof where embers lift off
 static void house_fire_update(float dt) {
     if (g_gh_dead || GH_READY) g_hfire = 1;
     { float tg_ = (!strcasecmp(cur_map, "huntersdream") && !g_hfire) ? 1.0f : 0.0f; g_dream_day += (tg_ - g_dream_day) * fminf(1.0f, 0.8f * dt); if (fabsf(tg_ - g_dream_day) < 0.01f) g_dream_day = tg_; }      // the brightness eases in and out
@@ -11703,7 +12064,7 @@ static void house_fire_update(float dt) {
     if (frand() < 8.0f * dt) { const float *e = g_hf[(int)(frand() * g_nhf) % g_nhf]; ember_spawn(e[0], e[1], e[3] + frand() * 2.0f, 0.7f); }
 }
 static void pan_path(char *out, size_t n, const char *map) { snprintf(out, n, "ux0:data/bbpsx/panels_%s.txt", map); }
-// BEGIN MAP DEFAULTS (written by embed_map_defaults.py: the panels_<map>.txt / texswap_<map>.txt files baked into the game; a file in ux0:data/bbpsx/ still wins)
+// BEGIN MAP DEFAULTS (written by embed_map_defaults.py: the panels / texswap / objedit / enemies files baked into the game; a file in ux0:data/bbpsx/ still wins)
 static const char *const PAN_DEF[][2] = {
     { "backstreets",
       "-32.762 14.819 4.387 8.159 16.090 -1.5100\n"
@@ -11721,6 +12082,16 @@ static const char *const PAN_DEF[][2] = {
     { "cliniccourtyard",
       "1.586 1.211 1.808 5.211 5.730 0.5812\n"
       "-17.328 15.889 2.383 8.846 15.605 -1.5485\n"
+    },
+    { "cw_courtyard",
+      "25.101 -9.238 14.488 22.787 15.626 3.1418 -1\n"
+      "33.306 -13.427 21.855 5.912 6.687 1.5747 -1\n"
+      "30.853 -10.340 20.456 3.063 4.611 1.5747 -1\n"
+      "13.236 -13.836 2.500 3.695 6.391 4.7032 -1\n"
+      "32.416 -18.118 16.171 7.405 9.885 0.0413 -1\n"
+      "32.466 -18.106 16.249 9.796 9.618 0.0413 -1\n"
+      "32.387 -17.170 16.205 9.128 9.261 -0.0152 -1\n"
+      "-2.562 41.444 14.831 4.902 5.808 3.1411 -1\n"
     },
     { "de_basement",
       "-24.414 16.919 1.476 8.221 7.770 4.6744\n"
@@ -11830,6 +12201,7 @@ static const char *const PAN_DEF[][2] = {
       "12.385 -0.056 20.212 3.513 5.740 -1.5270 -1\n"
       "-12.182 0.004 20.221 2.000 2.500 1.5632 -1\n"
       "-12.182 0.004 20.221 6.257 6.427 1.5632 -1\n"
+      "-13.354 -0.017 1.702 3.763 5.248 -1.5518 -1\n"
     },
     { "poisonchannel",
       "-42.733 -97.510 1.702 4.925 4.365 1.5743\n"
@@ -11856,6 +12228,47 @@ static const char *const TSW_DEF[][2] = {
       "1435 13 29\n"
       "1281 13 29\n"
       "1282 13 29\n"
+    },
+    { "cw_courtyard",
+      "90 0 7\n"
+      "95 0 7\n"
+      "96 0 7\n"
+      "91 0 7\n"
+      "92 0 7\n"
+      "93 0 7\n"
+      "94 0 7\n"
+      "99 0 7\n"
+      "103 0 7\n"
+      "98 0 7\n"
+      "102 0 7\n"
+      "101 0 7\n"
+      "97 0 7\n"
+      "100 0 7\n"
+      "168 0 7\n"
+      "165 0 7\n"
+      "162 0 7\n"
+      "159 0 7\n"
+      "156 0 7\n"
+      "155 0 7\n"
+      "158 0 7\n"
+      "161 0 7\n"
+      "164 0 7\n"
+      "163 0 7\n"
+      "166 0 7\n"
+      "167 0 7\n"
+      "160 0 7\n"
+      "157 0 7\n"
+      "154 0 7\n"
+      "134 0 4\n"
+      "136 0 4\n"
+      "138 0 4\n"
+      "133 0 4\n"
+      "135 0 4\n"
+      "137 0 4\n"
+      "226 3 3\n"
+      "273 3 3\n"
+      "285 3 3\n"
+      "57 3 3\n"
     },
     { "gascoignearena",
       "255 3 30\n"
@@ -12062,6 +12475,32 @@ static const char *const TSW_DEF[][2] = {
       "853 0 11\n"
       "854 0 11\n"
       "1591 0 9\n"
+    },
+    { NULL, NULL } };
+static const char *const OBJ_DEF[][2] = {
+    { "cw_courtyard",
+      "M 9.000 -5.000 0.000 9.385 -1.245 0.000 0.0000\n"
+      "C 9.000 -5.000 0.000 12.232 -2.099 0.023 0.3652\n"
+      "M 15.000 -4.600 0.000 15.492 -5.329 0.000 -2.5790\n"
+      "C 18.500 1.400 0.000 21.131 -0.828 -0.030 0.0000\n"
+      "C 18.500 1.400 0.000 22.219 -0.954 0.020 0.0000\n"
+      "C 18.500 1.400 0.000 22.914 -5.139 0.020 0.0000\n"
+      "M -1.000 -17.000 0.000 -3.417 -22.533 0.000 -2.1260\n"
+      "M -3.000 -17.500 0.000 -5.746 -21.364 0.000 -2.2446\n"
+      "C -1.600 37.800 11.700 -2.884 -4.893 -0.013 0.6311\n"
+      "C -1.600 37.800 11.700 -4.050 -5.767 0.019 -0.8582\n"
+      "C 11.400 35.000 11.700 8.964 28.784 11.793 0.0000\n"
+      "C 11.400 35.000 11.700 -4.471 29.145 11.720 0.0000\n"
+      "C 11.400 35.000 11.700 -5.052 29.429 11.720 0.0000\n"
+      "C 35.944 -21.508 0.000 6.471 -8.114 0.000 0.8086\n"
+    },
+    { NULL, NULL } };
+static const char *const ENM_DEF[][2] = {
+    { "cw_courtyard",
+      "5 19.500 -7.500 0.000 0.0000\n"
+      "2 -4.500 -4.500 0.000 -1.5708\n"
+      "8 -4.500 31.500 11.700 -1.5708\n"
+      "3 1.500 37.500 11.700 -1.5708\n"
     },
     { NULL, NULL } };
 // END MAP DEFAULTS
@@ -12409,6 +12848,71 @@ static void gb_init(void) {      // gilbert_boss: phases 4 (table) and 5 (free) 
     gb_ok = BPH[4].idle >= 0 && BPH[4].n > 0 && BPH[5].idle >= 0 && BPH[5].run >= 0 && BPH[5].n > 0;
     { char t[200]; snprintf(t, sizeof t, "gilbert: table moves %d (idle %d), free moves %d (idle %d walk %d), break-free %d, death %d, ok=%d", BPH[4].n, BPH[4].idle, BPH[5].n, BPH[5].idle, BPH[5].run, BPH[4].trans, BPH[5].death, gb_ok); maplog("%s%s", t, ""); }
 }
+static int g_sab_board = 0, g_yh0_board = 0, g_yh8_torch = -1;      /* sabre_board: the yh_board.bin sabre men carry the board man's broken board in their empty left hand; the black-coated sabre men (enemy.bin) carry his torch there instead (g_yh0_torch: the torch's section, for its flame) */
+static int yh_add_part(int kind) {      /* H is the model being loaded. kind 0: the board (T_WoodBroken, held in yh_shield.bin's right hand: mirrored across y = 0 into the left); kind 1: the torch (yh_shield.bin's left-hand torch parts, already on that side). Returns the first added section (-1: nothing added) */
+    FILE *f = fopen("ux0:data/bbpsx/yh_shield.bin", "rb"); if (!f) f = fopen("app0:yh_shield.bin", "rb"); if (!f) return -1;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET); uint8_t *d = malloc(sz > 0 ? sz : 1); if (!d || fread(d, 1, sz, f) != (size_t)sz) { fclose(f); free(d); return -1; } fclose(f);
+    if (sz < 32 || memcmp(d, "BBH", 3)) { free(d); return -1; }
+    uint32_t nV, nI, nS, nT; memcpy(&nV, d + 4, 4); memcpy(&nI, d + 8, 4); memcpy(&nS, d + 24, 4); memcpy(&nT, d + 28, 4);
+    size_t p = 32; int want[32]; size_t tpx[32]; uint16_t tw[32], th[32]; int ntw = 0;
+    for (uint32_t i = 0; i < nT && p < (size_t)sz; i++) { uint8_t l = d[p++]; char nm[64]; size_t ln = l < 63 ? l : 63; memcpy(nm, d + p, ln); nm[ln] = 0; p += l; uint16_t w, h; memcpy(&w, d + p, 2); memcpy(&h, d + p + 2, 2); p += 4;
+        if (i < 32) { want[i] = kind == 0 ? ci_has(nm, "woodbroken") : ci_has(nm, "torch"); tpx[i] = p; tw[i] = w; th[i] = h; if (want[i]) ntw++; } p += (size_t)w * h * 4; }
+    if (!ntw || nT > 32 || p + 12 * (size_t)nS + 24 * (size_t)nV + 2 * (size_t)nI > (size_t)sz) { free(d); maplog("yh part: nothing to take from yh_shield.bin%s%s", "", ""); return -1; }
+    size_t sp = p, vp = sp + 12 * (size_t)nS, ip = vp + 24 * (size_t)nV;
+    int32_t *map = malloc((size_t)nV * sizeof(int32_t)); if (!map) { free(d); return -1; } for (uint32_t v = 0; v < nV; v++) map[v] = -1;
+    uint32_t nn = 0, ni = 0; int nsel = 0;
+    for (uint32_t i = 0; i < nS; i++) { uint32_t a_, b_; uint16_t t_, fl_; memcpy(&a_, d + sp + i * 12, 4); memcpy(&b_, d + sp + i * 12 + 4, 4); memcpy(&t_, d + sp + i * 12 + 8, 2); memcpy(&fl_, d + sp + i * 12 + 10, 2);
+        if (t_ >= nT || !want[t_] || (kind == 1 && fl_ != 2) || (kind == 0 && fl_ != 0)) continue; nsel++; ni += b_ - b_ % 3;
+        for (uint32_t k = 0; k < b_; k++) { uint16_t x; memcpy(&x, d + ip + (size_t)(a_ + k) * 2, 2); if (x < nV && map[x] < 0) map[x] = (int32_t)nn++; } }
+    if (!nsel || H.nV + nn > 65000) { free(map); free(d); return -1; }
+    int lb_ = -1; { int cnt_[256]; memset(cnt_, 0, sizeof cnt_); for (uint32_t v = 0; v < H.nV; v++) { const float *q = H.rest + (size_t)v * 5; float dx = q[0] + 0.045f, dy = q[1] + 0.426f, dz = q[2] - 0.961f; if (dx * dx + dy * dy + dz * dz < 0.15f * 0.15f) cnt_[H.vb[v * 4]]++; } int bc_ = 0; for (int b = 0; b < 256; b++) if (cnt_[b] > bc_) { bc_ = cnt_[b]; lb_ = b; } }      /* the left hand: the bone most of the model's vertices around the Yharnamites' left hand hang on (bone 5 in the yh_ models) */
+    if (lb_ < 0) { free(map); free(d); maplog("yh part: no left hand found where the Yharnamites' is%s%s", "", ""); return -1; }
+    uint32_t v0 = H.nV, i0 = H.nI, s0 = H.nS; int tmap[32]; for (int i = 0; i < 32; i++) tmap[i] = -1;
+    for (uint32_t i = 0; i < nT && i < 32; i++) if (want[i]) { tmap[i] = (int)H.nT; H.tex = realloc(H.tex, (size_t)(H.nT + 1) * sizeof(GLuint)); glGenTextures(1, H.tex + H.nT); tex_upload(H.tex[H.nT], tw[i], th[i], d + tpx[i]); H.nT++; }
+    H.rest = realloc(H.rest, (size_t)(v0 + nn) * 5 * sizeof(float)); H.vb = realloc(H.vb, (size_t)(v0 + nn) * 4);
+    for (uint32_t v = 0; v < nV; v++) if (map[v] >= 0) { float q[5]; memcpy(q, d + vp + (size_t)v * 24, 20); if (kind == 0) q[1] = -q[1]; uint32_t o = v0 + (uint32_t)map[v]; memcpy(H.rest + (size_t)o * 5, q, 20); H.vb[o * 4] = (uint8_t)lb_; H.vb[o * 4 + 1] = (uint8_t)lb_; H.vb[o * 4 + 2] = 255; H.vb[o * 4 + 3] = 0; }      /* (the board is mirrored to the left: y turned round) */
+    H.idx = realloc(H.idx, (size_t)(i0 + ni) * 2); H.sec = realloc(H.sec, (size_t)(H.nS + nsel) * sizeof(HSection));
+    uint32_t w_ = i0; int big = -1; uint32_t bigc = 0;
+    for (uint32_t i = 0; i < nS; i++) { uint32_t a_, b_; uint16_t t_, fl_; memcpy(&a_, d + sp + i * 12, 4); memcpy(&b_, d + sp + i * 12 + 4, 4); memcpy(&t_, d + sp + i * 12 + 8, 2); memcpy(&fl_, d + sp + i * 12 + 10, 2);
+        if (t_ >= nT || !want[t_] || (kind == 1 && fl_ != 2) || (kind == 0 && fl_ != 0)) continue;
+        uint32_t st = w_;
+        for (uint32_t k = 0; k + 2 < b_; k += 3) { uint16_t x0, x1, x2; memcpy(&x0, d + ip + (size_t)(a_ + k) * 2, 2); memcpy(&x1, d + ip + (size_t)(a_ + k + 1) * 2, 2); memcpy(&x2, d + ip + (size_t)(a_ + k + 2) * 2, 2);
+            H.idx[w_++] = (uint16_t)(v0 + map[x0]); if (kind == 0) { H.idx[w_++] = (uint16_t)(v0 + map[x2]); H.idx[w_++] = (uint16_t)(v0 + map[x1]); } else { H.idx[w_++] = (uint16_t)(v0 + map[x1]); H.idx[w_++] = (uint16_t)(v0 + map[x2]); } }      /* (a mirror turns triangles inside out: two corners swapped back) */
+        H.sec[H.nS].start = st; H.sec[H.nS].count = w_ - st; H.sec[H.nS].tex = (uint16_t)tmap[t_]; H.sec[H.nS].flag = 0;      /* (flag 0: always drawn, not only while "firing" like a pistol) */
+        if (w_ - st > bigc) { bigc = w_ - st; big = (int)H.nS; } H.nS++; }
+    H.nV += nn; H.nI = w_;
+    free(H.skinned); H.skinned = malloc((size_t)H.nV * 5 * sizeof(float)); if (H.skinned) memcpy(H.skinned, H.rest, (size_t)H.nV * 5 * sizeof(float));
+    free(map); free(d);
+    { char t_[140]; snprintf(t_, sizeof t_, "yh part: %s, %u vertices, %d parts in the left hand (bone %d)", kind == 0 ? "board" : "torch", (unsigned)nn, nsel, lb_); maplog("%s%s", t_, ""); }
+    return kind == 1 ? big : (int)s0;
+}
+static void gh_cane_hide(void) {      /* gh_cane: gehr.bin is the old Gehrman's own model, cane and all: a section that hangs almost entirely on one hand bone (and is not his weapon or pistol) is his cane, and is taken off for the fight. gh_hide.txt: section numbers to hide instead (one per line); gh_keepcane.txt: hide nothing */
+    Char *C = &GEHC; if (!C->ok || !C->vb || fopen_exists("ux0:data/bbpsx/gh_keepcane.txt")) return;
+    int hl = -1; for (uint32_t i = 0; i < C->nS; i++) if (C->sec[i].flag == 2 && C->sec[i].count) { hl = C->vb[C->idx[C->sec[i].start] * 4]; break; }
+    int hr = C->wbone >= 0 ? C->wbone : C->hand, hid = 0;
+    for (uint32_t i = 0; i < C->nS; i++) { const HSection *S = &C->sec[i]; int nh = 0, nt = 0, b0 = S->count ? C->vb[C->idx[S->start] * 4] : -1;
+        for (uint32_t k = 0; k < S->count; k++) { int b = C->vb[C->idx[S->start + k] * 4]; nt++; if (b == hl || b == hr) nh++; }
+        char t_[140]; snprintf(t_, sizeof t_, "gehr section %u: flag %u, %u indices, tex %u, first bone %d, %d%% on a hand bone", (unsigned)i, (unsigned)S->flag, (unsigned)S->count, (unsigned)S->tex, b0, nt ? nh * 100 / nt : 0); maplog("%s%s", t_, ""); }
+    FILE *f = fopen("ux0:data/bbpsx/gh_hide.txt", "r");
+    if (f) { int v; while (fscanf(f, "%d", &v) == 1) if (v >= 0 && v < (int)C->nS) { C->sec[v].flag = 99; hid++; } fclose(f); maplog("gehrman: sections hidden from gh_hide.txt%s%s", "", ""); return; }
+    for (uint32_t i = 0; i < C->nS; i++) { HSection *S = &C->sec[i]; if (S->flag != 0 || S->count < 24) continue; int nh = 0, wp_ = 0; for (uint32_t k = 0; k < S->count; k++) { uint32_t vv_ = C->idx[S->start + k]; int b = C->vb[vv_ * 4]; if (C->vb[vv_ * 4 + 3] != 0) wp_ = 1; if (b == hl || b == hr) nh++; } if (wp_) continue;      /* (his Burial Blade is marked per vertex, not per part: those parts are skipped) */
+        float mn_[3] = { 1e9f, 1e9f, 1e9f }, mx_[3] = { -1e9f, -1e9f, -1e9f }; if (C->rest) for (uint32_t k = 0; k < S->count; k++) { const float *q = C->rest + (size_t)C->idx[S->start + k] * 5; for (int a = 0; a < 3; a++) { if (q[a] < mn_[a]) mn_[a] = q[a]; if (q[a] > mx_[a]) mx_[a] = q[a]; } }
+        float ext_ = fmaxf(mx_[0] - mn_[0], fmaxf(mx_[1] - mn_[1], mx_[2] - mn_[2])) * (C->scale > 0.0f ? C->scale : 1.0f);      /* (a cane is long; a glove or a hand is not) */
+        if (nh * 100 >= (int)S->count * 85 && ext_ > 0.45f) { S->flag = 99; hid++; char t_[80]; snprintf(t_, sizeof t_, "gehrman: cane section %u taken off", (unsigned)i); maplog("%s%s", t_, ""); } }
+    if (hid) return;
+    /* gh_cane_mesh: no separate part: the cane is part of his body mesh. Pose him once (first frame of his first animation) and take off the triangles whose corners all hang on a hand bone and lie more than 25 cm from it (a hand reaches about 20 cm; a cane about 90) */
+    if (!C->skinned || !C->pose || C->nA == 0) { maplog("gehrman: no cane section found, and no pose to look for it in the mesh%s%s", "", ""); return; }
+    Char *sv_ = CUR; CUR = C; hunter_pose(0, 0.0f, -1, 0.0f, 0.0f); hunter_skin(); CUR = sv_;
+    uint8_t *cane_ = calloc(C->nV ? C->nV : 1, 1); if (!cane_) return; int ncv_ = 0;
+    for (uint32_t v = 0; v < C->nV; v++) { int b = C->vb[v * 4]; if (C->vb[v * 4 + 3] != 0 || C->vb[v * 4 + 2] < 200 || (b != hl && b != hr) || b < 0 || b >= (int)C->nB) continue;
+        const float *m = C->pose + (size_t)b * 12, *q = C->skinned + (size_t)v * 5; float dx = q[0] - m[3], dy = q[1] - m[7], dz = q[2] - m[11];
+        if (dx * dx + dy * dy + dz * dz > 0.25f * 0.25f) { cane_[v] = 1; ncv_++; } }
+    int ntri_ = 0;
+    if (ncv_ >= 8) for (uint32_t i = 0; i < C->nS; i++) { HSection *S = &C->sec[i]; if (S->flag == 1 || S->flag == 2) continue;
+        for (uint32_t k = 0; k + 2 < S->count; k += 3) { uint16_t *t = C->idx + S->start + k; if (cane_[t[0]] && cane_[t[1]] && cane_[t[2]]) { t[1] = t[0]; t[2] = t[0]; ntri_++; } } }      /* (a triangle with three equal corners draws nothing) */
+    free(cane_);
+    { char t_[140]; snprintf(t_, sizeof t_, "gehrman: cane in the mesh: %d vertices far out on a hand bone (hands %d / %d), %d triangles taken off", ncv_, hl, hr, ntri_); maplog("%s%s", t_, ""); }
+}
 static void gh_init(void) {      // gehrman_boss: his model must carry the same animations in the same order as Gascoigne's hunter (phases 0 / 1 of the table are reused)
     Char *C = &GEHC; C->scale = 1.1f;
     int same = boss_ok && cpick(C, "Idle1H") == BPH[0].idle && cpick(C, "Run1H") == BPH[0].run && cpick(C, "Idle2H") == BPH[1].idle && cpick(C, "Run2H") == BPH[1].run && cpick(C, "2HTransform") == BPH[0].trans && cpick(C, "Countered") == BPH[0].counter
@@ -12421,7 +12925,7 @@ static void gh_init(void) {      // gehrman_boss: his model must carry the same 
     if (same && BPH[1].death < 0 && BPH[1].visc >= 0) BPH[1].death = BPH[1].visc;      // he has no death of his own: he goes down like a visceraled man
     gh_ok = same;
     maplog("build: gehrman sword diagnostics v2%s%s", "", "");
-    maplog("build: 2026-11-20y Workshop note; 2026-11-20x fps cap measured in time (30 and 24 now read right on a counter); 2026-11-20w Amygdala added blood switched off; 2026-11-20v crater listed in new game plus only when earned this run; 2026-11-20u new game plus hides Forbidden Woods Crater and Moonlit Water on the travel list; 2026-11-20t sick room panels baked (first floor now has two); 2026-11-20s purple-eyed poison rats in the blood moon; 2026-11-20r motion blur row, one fog distance (60), blood moon tiers and extras; 2026-11-20q The Doll's voice slots (doll_1..13), Hunter's Dream soundtrack (mus_hd3.wav then mus_hd.wav; once the house burns only mus_gehrman.wav, in his fight), Rom's lake has the Amygdala arena's mist, Moon Presence (never in a boss rush) hangs in the blood moon (moonpres.bin flip-book, only after Gehrman and the Amygdala), chapel note shortened, new game starts clean (no old story, no moon arena), Rom fight: children skin less often, rom prof line, chapel gate shut in a rush, left hand lets go to heal, reaches the hilt, moon sword glow on blade, swipe both ways, no arena lanterns in a boss rush, chapel gate v4, Gehrman Oedon line, Byrgenwerth travel, left-hand IK fix, moon attack list%s%s", "", "");      /* (a marker, so a log shows which build it came from) */
+    maplog("build: 2026-11-27p the courtyard's texture swaps and creatures are built in, the EDITORS page is hidden again; 2026-11-27o the EDITORS page is back (to redo the courtyard's texture swaps); 2026-11-27n the chapel's door to the courtyard stands open; the EDITORS page is hidden again; 2026-11-27m OBJECT EDITOR and ENEMY PLACER on the EDITORS page (objedit_<map>.txt / enemies_<map>.txt, bakeable); 2026-11-27l the courtyard's 4 panels (with the one over the chapel doorway) and the chapel's are built in; 2026-11-27j the courtyard's chapel doors stand open; 2026-11-27i the Dream's floor lanterns can stand in the courtyard too (floorlamps_<map>.txt); 2026-11-27h the System menu has an EDITORS page again (map / texture editor, panel editor, door tints); 2026-11-27g fixes the crash when Henryk and Eileen fight (their charged blow, blood vial and blunderbuss moves were looked up in the Hunter\'s animations instead of their own); 2026-11-27f the Oedon Chapel door opposite the stairs opens onto a Cathedral Ward courtyard (level_cw_courtyard.bin from make_cw_courtyard.py); 2026-11-27e the Hunter's Dream intro camera no longer dips through the ground; 2026-11-27d the blood moon sky: indigo clouds with blue-lavender highlights, magenta low down (a colour map of the sky picture); 2026-11-27c the blood moon sky keeps its blues and highlights (the purple tint mostly on the dark parts); 2026-11-27b the torch description no longer mentions the L1 swing; 2026-11-27a L1 with the torch: a slow torch swing (HunterTrch_Atk1) that burns and drives beasts back; 2026-11-26z the torch's description tells that beasts fear it (no line about bosses); 2026-11-26x your lit torch keeps beasts at bay (they back off and rarely lunge; not bosses); 2026-11-26w the torch goes to the yh_board.bin sabre men (no board, no blocking); the black-coated sabre men hold nothing extra; 2026-11-26v the capitals font draws commas, full stops, colons, apostrophes and dashes; 2026-11-26u a dying boss keeps his own name on the bar (no Father Gascoigne / Cleric Beast flash); 2026-11-26t boss names in mixed case in the dialogue font (Father Gascoigne, Eileen the Crow ...); 2026-11-26s a Hunter's Mark used in the Dream or the Workshop takes you back to the Dream's waking spot (free); 2026-11-26r the 45 fps option is gone (60, 30, 24; a saved 45 becomes 30); 2026-11-26q the black-coated sabre men hold a burning torch (from yh_shield.bin) in their raised hand instead of the board; 2026-11-26p the common sabre Yharnamites (enemy.bin) carry the board too; the left hand is found on each model; 2026-11-26o the sabre men carry the broken board (from yh_shield.bin) in their left hand, and block with it; 2026-11-26n the sabre Yharnamite (yh_board.bin) no longer blocks: only the board man (yh_shield.bin) does; 2026-11-26m shield and board men: blocked blows wear the guard down until it breaks, and chip damage can finish them; 2026-11-26l Gehrman's cane (the T_Wood part in his left hand, from gehr.bin) is taken off, his blade kept; 2026-11-26k Gehrman's cane is taken off his boss model (a separate part, or the triangles of his mesh far out on a hand bone); 2026-11-26i Gascoigne and Gehrman: the smooth model lock-on again, on their body only (no weapon or limbs); 2026-11-26h Gascoigne and Gehrman back on the old lock-on point; 2026-11-26g only Henryk shoots, Eileen never; 2026-11-26f the chapel table stands further to the left of the north door, out of the doorway; 2026-11-26e Henryk holds the Hunter's blunderbuss mesh in his left hand; 2026-11-26d NPC hunters: charged blows hit 1.8x, Henryk's cleaver keeps a chosen form (unfolded: longer reach, heavier), a blunderbuss shot from range that staggers a swinging player; 2026-11-26c NPC hunter tactics for Eileen and Henryk (blood vial at half health, fiercer below 30 %, combos, charged blows); 2026-11-26b the chapel table spot accepts the lower floor by the doors; 2026-11-26a the chapel table goes left of the north door (behind-left of the lantern, facing the exit), only where there is floor; 2026-11-25z the starting sickroom gives its table too (the other sickroom is its mirror); 2026-11-25y the chapel table is the sickroom table (saved to cache_table.bin on the Vita when a sickroom loads; the plain table until then); 2026-11-25x the chapel and sickroom notes and their lanterns stay after reading; the chapel note's table stands left of the north door (L1 + R1 + O moves it); 2026-11-25w floor lanterns get an octagonal handle; the other sickroom's note and the chapel note glow from lanterns; the chapel note lies on a new table; 2026-11-25v the Doll's little ones boxes split where her two clips split; 2026-11-25u the floor lanterns' base and lid are octagons; 2026-11-25t the Doll's little ones talk is two boxes, one per voice clip; 2026-11-25s the lock-on glow is fainter and nearly white, with a fainter, sparser trail; 2026-11-25r a dark grey base and lid on each floor lantern; 2026-11-25q the floor lanterns are two crossed panels fixed in the world; 2026-11-25p floor lanterns: deeper floor search, built-in sprite when the map has none, lanterns on the Doll and Gehrman glow markers, both NPCs step aside; 2026-11-25o CRT STYLE row (off / basic / full) and an Advanced display settings page; 2026-11-25n floor lanterns use the glow light positions (a lantern on the floor, or the table, under each glow, tied to it); 2026-11-25m the floor lantern and its glow share one fixed point (the camera no longer shifts the light); 2026-11-25l a lantern on the floor under each glow in the Dream and the Workshop; 2026-11-25k light beams on lit lanterns (lightbeams.txt adds more) and the echo-eye glow on the lock-on; 2026-11-25j clocks logged at start; 2026-11-25i Gascoigne and Gehrman keep the model lock-on; 2026-11-25h bosses keep the old lock-on point; 2026-11-25g dock_safe.txt: normal clocks for the VitaDock; 2026-11-25f 45 fps counted in screen refreshes; 2026-11-25e vertex snapping removed, texture dither change undone; 2026-11-25d vertex snap row back in the System menu, remembered; 2026-11-25c texture dither back (in the dithered shaders), 45 fps option; 2026-11-25b object blur removed from the menu and switched off; 2026-11-25a board and shield men block frontal hits, heavy / charged / transform attacks break the guard; 2026-11-24z guard break stagger for the board and shield Yharnamites; 2026-11-24y Yharnamite impact flinches; 2026-11-24x no broken limb pop ups; 2026-11-24w Yharnamites: more flinches, a stagger pose, visceral and ordinary death falls; 2026-11-24v lock-on follows the drawn model; 2026-11-24u transforming mid-swing adds 20 percent damage to that swing; 2026-11-24t transform in the middle of an attack; 2026-11-24s story file gets a backup copy; 2026-11-24r music box pose (if the hunter animations have one); 2026-11-24q story file repair for the blood moon sky; 2026-11-24o Workshop note light back at its old spot; 2026-11-24n fire crackle without the low roar; 2026-11-24m the Tomb of Oedon lamp is dead while Henryk and Eileen fight; 2026-11-24l fire crackle in the burning Dream and Workshop (made in code, plays through the loading screen); 2026-11-24k Dream and Workshop music plays through the loading screen between them; 2026-11-24j Workshop second note returns each new game plus cycle after Rom; 2026-11-24i Workshop note moved to 21.686 -18.582, second note after Rom; 2026-11-24h Rom 7500 and the Amygdala 8500 blood echoes; 2026-11-24g the little girl asks you to help or refuse; 2026-11-24f inventory category name moved under the tabs; 2026-11-24e object blur safer (stray alpha ignored, oblur_debug.txt shows the velocity picture); 2026-11-24d credits in the dialogue font (lower case, brackets); 2026-11-24c object blur (velocity shader, System menu row); 2026-11-24b Rabid Dog Alley: one extra enemy; 2026-11-24a Moonside Lake drop: no get-up animation; 2026-11-20aa boss rush: Gehrman and the burning Dream only come at the sixth fight, and ending the rush clears the fire; 2026-11-20z auto resolution: floor at default, climbs back, on/off row; 2026-11-20y Workshop note; 2026-11-20x fps cap measured in time (30 and 24 now read right on a counter); 2026-11-20w Amygdala added blood switched off; 2026-11-20v crater listed in new game plus only when earned this run; 2026-11-20u new game plus hides Forbidden Woods Crater and Moonlit Water on the travel list; 2026-11-20t sick room panels baked (first floor now has two); 2026-11-20s purple-eyed poison rats in the blood moon; 2026-11-20r motion blur row, one fog distance (60), blood moon tiers and extras; 2026-11-20q The Doll's voice slots (doll_1..13), Hunter's Dream soundtrack (mus_hd3.wav then mus_hd.wav; once the house burns only mus_gehrman.wav, in his fight), Rom's lake has the Amygdala arena's mist, Moon Presence (never in a boss rush) hangs in the blood moon (moonpres.bin flip-book, only after Gehrman and the Amygdala), chapel note shortened, new game starts clean (no old story, no moon arena), Rom fight: children skin less often, rom prof line, chapel gate shut in a rush, left hand lets go to heal, reaches the hilt, moon sword glow on blade, swipe both ways, no arena lanterns in a boss rush, chapel gate v4, Gehrman Oedon line, Byrgenwerth travel, left-hand IK fix, moon attack list%s%s", "", "");      /* (a marker, so a log shows which build it came from) */
     { char t[160]; snprintf(t, sizeof t, "gehrman: idle %d run %d trans %d, animations %s Gascoigne's, ok=%d", cpick(C, "Idle1H"), cpick(C, "Run1H"), cpick(C, "2HTransform"), same ? "match" : "DO NOT match", gh_ok); maplog("%s%s", t, ""); }
 }
 static void boss_stats(void) {                                   // body numbers and animation slots of the current phase
@@ -12595,7 +13099,7 @@ static void limb_break(int k) {
     blood_burst(bx, by, bz, bx - EN.p.x, by - EN.p.y, 26, 5.0f); blood_burst(bx, by, bz, 0.0f, 0.0f, 14, 3.0f);
     snd_play(S_PARRY, 1.0f); g_nx_dly = (int)(SND_RATE * 0.07f); snd_play_lr(S_PARRY, 0.8f, 0.8f, 0.58f); snd_play_at(S_CB_HOWL, EN.p.x, EN.p.y, 1.3f);      /* the same sounds as a shot that staggers him (the crack, then his howl), with a second, deeper crack a moment after: the bone going */
     if (g_shake < 0.6f) g_shake = 0.6f; if (g_flash < 0.35f) g_flash = 0.35f;
-    { char t_[48]; snprintf(t_, sizeof t_, "%s BROKEN", g_lb_name[k]); say(t_); maplog("limb_break: %s%s", t_, ""); }
+    { char t_[48]; snprintf(t_, sizeof t_, "%s BROKEN", g_lb_name[k]); /* limb_quiet: no pop up any more, the log line stays */ maplog("limb_break: %s%s", t_, ""); }
     { float x_ = EN.hp_max * 0.04f; if (EN.hp - x_ < 1.0f) x_ = EN.hp - 1.0f; if (x_ > 0.0f) { EN.hp -= x_; EN.dmg_sum += (int)(x_ + 0.5f); } }      /* the break itself costs him 4% of his health (it never kills) */
     if (BS.pend || BS.sub == SUB_TRANS || BS.sub == SUB_DEAD || EN.state == E_DEAD || g_cb_intro) return;      /* about to change form: no stagger, the limb is broken all the same */
     if (BS.sub == SUB_STAG && EN.stagger) return;      /* already open for a visceral: leave that alone */
@@ -12629,7 +13133,7 @@ static void boss_hurt(float dmg) {
         g_gh_dying = gh_map();
         if (gh_map()) { snd_play_at_p(S_BOSS_YELL, EN.p.x, EN.p.y, 2.0f, 0.74f); snd_play_at_p(S_BOSS_YELL, EN.p.x, EN.p.y, 1.6f, 0.88f); } else snd_play_at(cb_map() ? S_CB_DEATH : S_BOSS_DEATH, EN.p.x, EN.p.y, 1.3f); g_pvisc_abort = 1; music_boss(0);      // gehrman_boss: he dies with Gascoigne's human cry, not the beast's
         EN.hp = 0.0f; EN.state = E_DEAD; BS.sub = SUB_DEAD; EN.st = 0.0f; EN.stagger = 0; EN.vx = EN.vy = 0.0f; ENEMY.show_pistol = 0;
-        { int v = gh_map() ? 9000 : gb_map() ? 6000 : (cb_map() ? 4000 : echo_value(EN.type)); if (g_ng > 0) v = (int)(v * ng_hpm()); g_echoes += v; if (g_echo_gain_t <= 0.0f) g_echo_gain = 0; g_echo_gain += v; g_echo_gain_t = 2.5f; }
+        { int v = gh_map() ? 9000 : gb_map() ? 6000 : (rl_map() ? 7500 : (rom_map() && !moon_map() ? 8500 : (cb_map() ? 4000 : echo_value(EN.type))));      /* boss_echo: later bosses pay more: Cleric Beast 4000, Gascoigne 4500, Gilbert 6000, Rom 7500, the Amygdala 8500, Gehrman 9000 */ if (g_ng > 0) v = (int)(v * ng_hpm()); g_echoes += v; if (g_echo_gain_t <= 0.0f) g_echo_gain = 0; g_echo_gain += v; g_echo_gain_t = 2.5f; }
         g_insight += 3; if (g_insight > 99) g_insight = 99; if (rl_map() && g_rom_have && !g_rush && !(g_story & 4)) { g_story |= 4; story_save(); maplog("story: Rom is dead - the sky turns to the blood moon%s%s", "", ""); } if (gh_map()) { g_gh_dead = 1; if (!g_rush) g_gh_beaten = 1; g_gh_redo = 0; if (!g_rush) { inv_add("BloodstoneChunk", "BLOODSTONE CHUNK", 5, 1); say("OBTAINED BLOODSTONE CHUNK"); snd_play(S_PICKUP, 1.0f); } } else if (gb_map())      /* gehrman_chunk: he drops one */ { g_gb_dead = 1; g_gb_redo = 0; } else if (cb_map()) { if (!rom_map()) { g_cb_redo = 0; g_cb_dead = 1; g_cb_open = 1; save_write(0); } else if (!g_rush && !moon_map() && !rl_map()) amg_dead_set(1); }      /* the Amygdala: gone from the Dream's roof until his grave offering (not in a boss rush) */ else if (g_gas_redo) { g_gas_redo = 0; g_arena_hold = 1; } else { g_gas_dead = 1; g_arena_hold = 1; if (!g_rush) { g_arena_wait = 0.0f; g_night_pend = 1; g_banner_shown = 0; } }      // (boss rush: no night, no story cutscene)
         EN.sdur = g_gh_dying ? gh_dlen(BPH[BS.phase].death) : en_len(BPH[BS.phase].death); en_play(BPH[BS.phase].death, 0.1f, 1);
         return;
@@ -14080,9 +14584,15 @@ static int en_bone_world(const Enemy *e, int k, float *x, float *y, float *z) { 
     float cs = cosf(e->face + e->yaw_off), sn = sinf(e->face + e->yaw_off);
     *x = e->p.x + cs * lx - sn * ly; *y = e->p.y + sn * lx + cs * ly; *z = e->p.z + lz; return 1;
 }
+static int g_lock_origin = -1;      /* lock_model: lock_origin.txt on the card turns it off (the old behaviour: the lock-on sits on the enemy's origin) */
 static void en_lockpoint(int i, int pt, float *x, float *y, float *z) {
-    const Enemy *e = &ENS[i];
-    *x = e->p.x; *y = e->p.y; *z = e->p.z + e->cz;
+    const Enemy *e = &ENS[i]; if (g_lock_origin < 0) g_lock_origin = file_exists_("ux0:data/bbpsx/lock_origin.txt") ? 1 : 0;
+    *x = e->p.x; *y = e->p.y; *z = e->p.z + e->cz; int cen_ = 0;
+    int gb_ = e->type == 4 && (gh_map() || !strcasecmp(cur_map, "gascoignearena"));      /* lock_body: Father Gascoigne and Gehrman follow their body again, but only the body: their weapons (the long axe, the scythe) pulled the middle away from them */
+    if (e->ch.skinned && e->ch.nV > 16 && (e->type != 4 || gb_) && !g_lock_origin) {      /* lock_model: the lock-on sits on the middle of the model as it is drawn this frame (its root can lag behind a lunge or a roll), not on its origin */
+        double sx_ = 0.0, sy_ = 0.0; int n_ = 0; for (uint32_t v_ = 0; v_ < e->ch.nV; v_ += 4) { if (gb_ && e->ch.vb) { int b_ = e->ch.vb[v_ * 4]; if (b_ == e->ch.wbone || b_ == e->ch.hand || (e->ch.lmb && b_ < (int)e->ch.nB && e->ch.lmb[b_] != 0)) continue; } const float *q_ = &e->ch.skinned[v_ * 5]; sx_ += q_[0]; sy_ += q_[1]; n_++; }      /* (for the two of them: no weapon or hand verts, and only the trunk when the file says which bones are limbs) */
+        if (n_ > 0) { float lx_ = (float)(sx_ / n_), ly_ = (float)(sy_ / n_), cs0_ = cosf(e->face + e->yaw_off), sn0_ = sinf(e->face + e->yaw_off), wx0_ = e->p.x + cs0_ * lx_ - sn0_ * ly_, wy0_ = e->p.y + sn0_ * lx_ + cs0_ * ly_;
+            if (hypotf(wx0_ - e->p.x, wy0_ - e->p.y) < (gb_ ? 1.5f : 3.0f)) { *x = wx0_; *y = wy0_; cen_ = 1; } } }
     if (g_amyg_on && e->type == 4 && e->ch.pose && e->ch.nAt >= 4 && pt <= 1) {      // Amygdala: point 1 = the middle of his body (the posed spine_2 attachment, it rises and travels with him), point 0 = low at the back, between the hind legs and the tail
         float lx, ly, lz;
         if (pt == 1) { const float *m = e->ch.pose + (size_t)(e->ch.nB + 3) * 12; lx = m[3]; ly = m[7]; lz = m[11]; }
@@ -14091,7 +14601,7 @@ static void en_lockpoint(int i, int pt, float *x, float *y, float *z) {
         float wx_ = e->p.x + cs_ * lx - sn_ * ly, wy_ = e->p.y + sn_ * lx + cs_ * ly, wz_ = e->p.z + lz;
         if (hypotf(wx_ - e->p.x, wy_ - e->p.y) < 6.0f && wz_ > e->p.z - 0.2f && wz_ < e->p.z + 8.0f) { *x = wx_; *y = wy_; *z = wz_; return; }
     }
-    if (e->type == 5 && pt <= 0) { float wa_ = e->face + e->yaw_off; *x += cosf(wa_) * 0.8f; *y += sinf(wa_) * 0.8f; *z += 0.1f; }      // werewolf: the lock-on sat on its rump (its origin); it hangs in the middle of the body now
+    if (e->type == 5 && pt <= 0 && !cen_) { float wa_ = e->face + e->yaw_off; *x += cosf(wa_) * 0.8f; *y += sinf(wa_) * 0.8f; *z += 0.1f; }      // werewolf: the lock-on sat on its rump (its origin); it hangs in the middle of the body now
     if (pt <= 0 || pt >= en_lp_count(i)) return;
     float cs = cosf(e->face), sn = sinf(e->face), bx, by, bz, cx, cy, cz;
     if (pt == 1) {                                                        // the head: its bone if that gives a sensible spot, otherwise high up in front of him
@@ -14500,6 +15010,7 @@ static void links_load(void) {
     if (!txt) { txt = malloc(strlen(DEFAULT_LINKS) + 1); strcpy(txt, DEFAULT_LINKS); }
     links_parse(txt); free(txt);
     { char x_[200]; snprintf(x_, sizeof x_, "ic_firstfloorsickroom:BP_LevelLoader2_2 = ic_sickroom2:BP_LevelLoader_Door2\n"); links_parse(x_); }      /* sick2_door: the locked door in the starting sickroom (BP_LevelLoader2_2, y -19.8) leads here too */
+    { char x_[200]; snprintf(x_, sizeof x_, "oedonchapel:BP_LevelLoader_CW = cw_courtyard:BP_LevelLoader_Chapel\n"); links_parse(x_); }      /* cw_door: the chapel's far door (opposite the stairs) and the courtyard outside it (level_cw_courtyard.bin, made by make_cw_courtyard.py) */
     map_note(start_map);
     {   // every converted level_<map>.bin joins the R1+SELECT cycle, linked or not
         SceUID d = sceIoDopen("ux0:data/bbpsx");
@@ -14761,6 +15272,8 @@ static void bake_static(void) {
     for (int i = 0; i < nLads; i++) for (int k = 0; k < lad_nmv[i]; k++) if (lad_mv[i][k] < (int)nInst) instDyn[lad_mv[i][k]] = 1;      // lever_slide
     for (int i = 0; i < nPtc; i++) for (int k = 0; k < ptcs[i].np; k++) if (ptcs[i].inst[k] < nInst) instDyn[ptcs[i].inst[k]] = 1;      // ptc_lift
     for (int i = 0; i < g_nbrk; i++) if (g_brk[i].inst < (int)nInst) instDyn[g_brk[i].inst] = g_brk[i].broken ? 2 : 3;      // breakables: drawn one by one so a broken one can disappear
+    for (int k = 0; k < g_noe; k++) if ((g_oe[k].k == 'D' || g_oe[k].k == 'X') && g_oe[k].inst < (int)nInst) instDyn[g_oe[k].inst] = 2;      // obj_editor: deleted
+    if (g_oe_on && g_oe_sel >= 0 && g_oe_sel < (int)nInst && !instDyn[g_oe_sel]) instDyn[g_oe_sel] = 1;      // obj_editor: the picked object is drawn on its own while you move it
     nBld = 0; memset(bhash, 0, sizeof bhash); g_nlpan = 0;
     uint32_t nstat = 0;
     {      // nocol_inst: pieces you can see but walk through. Built in: the two basement pieces 97 and 98 (picked with the map editor at -7.1 16.8 / -4.8 16.6); more: ux0:data/bbpsx/nocol_<map>.txt, one piece number per line (the number the map editor logs as "tex pick: piece N")
@@ -14963,6 +15476,8 @@ static void cut_cam(float *ex, float *ey, float *ez, float *fx, float *fy, float
         float c = cosf(g_hd_yaw), sn = sinf(g_hd_yaw);
         *ex = g_hd_ox + c * rx - sn * ry; *ey = g_hd_oy + sn * rx + c * ry; *ez = g_hd_oz + rz;
         *fx = c * vx - sn * vy; *fy = sn * vx + c * vy; *fz = vz;
+        { static int off_ = -1; if (off_ < 0) off_ = file_exists_("ux0:data/bbpsx/hd_cam_free.txt") ? 1 : 0; float gz_ = 0.0f;      /* hd_cam_floor: the sequence's camera dips through the Dream's ground for a moment (the PSX floor is not where the original's was), so the floor popped away and back; it is kept 35 cm above the ground there instead, easing in. hd_cam_free.txt: the old path */
+          if (!off_ && cw_floor(&world, *ex, *ey, *ez + 2.0f, &gz_) && fabsf(gz_ - g_hd_oz) < 1.2f && *ez < gz_ + 0.6f) { float d_ = gz_ + 0.6f - *ez, lift_ = d_ < 0.5f ? d_ * d_ : d_ - 0.25f; *ez += lift_ > 0.0f ? lift_ : 0.0f; if (*ez < gz_ + 0.35f) *ez = gz_ + 0.35f; } }
         return;
     }
     if (g_cut_gas) {      // gas_intro: the four shots of Seq_GasIntro, sampled every 0.5 s from the camera rig
@@ -15010,6 +15525,35 @@ static void music_update(float dt) {
     V->vl = V->vr = g_mus_cur * (g_hd_mus ? (g_hd_gh ? g_hd_gvol : g_hd_mvol) : g_amb_cfg[6]); // louder boss music (v2)
     { static float lt_; lt_ -= dt; if (lt_ <= 0.0f && g_mus_state) { lt_ = 4.0f; snd_log("music voice on/state/vol%", V->on * 10 + g_mus_state, (int)(V->vl * 100.0f)); snd_log("music pos/len", (int)V->pos, V->n); } }
 }
+/* fire_crackle: the burning house's sound, made here in code (no sound file): a soft roar of filtered noise with random pops and snaps laid over it, 4 s long and seamless, made the first time the Dream burns and played on the rain loop's voice (the Dream has no rain) */
+static int16_t *g_fire_buf; static int g_fire_n;
+static uint32_t fx_rng(uint32_t *s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return *s = x; }
+static float fx_f(uint32_t *s) { return (float)(fx_rng(s) & 0xffffffu) / 16777216.0f; }
+static void fire_make(void) {
+    if (g_fire_buf || g_fire_n < 0) return;
+    const int N = SND_RATE * 4; float *b = (float *)calloc((size_t)N, sizeof(float)); int16_t *o = (int16_t *)malloc((size_t)N * sizeof(int16_t));
+    if (!b || !o) { free(b); free(o); g_fire_n = -1; return; }
+    uint32_t sd = 0x9E3779B9u; float lp1 = 0.0f, lp2 = 0.0f, am = 0.7f, amt = 0.7f;
+    for (int pass = 0; pass < 2; pass++) for (int i = 0; i < N; i++) {      /* the roar: run twice round so the end meets the start; the second round is kept */
+        float w = fx_f(&sd) * 2.0f - 1.0f; lp1 += 0.10f * (w - lp1); lp2 += 0.006f * (w - lp2);
+        if ((i & 4095) == 0) amt = 0.45f + 0.55f * fx_f(&sd);
+        am += (amt - am) * 0.0006f;
+        if (pass == 1) b[i] = (lp1 - lp2) * am * 0.0f;      /* no_muffle: the low roar underneath is gone, only the pops are left */
+    }
+    for (int k = 0; k < 4 * 90; k++) {      /* about 70 pops a second, a few of them big snaps, some doubled; they wrap round the end of the loop */
+        int at = (int)(fx_rng(&sd) % (uint32_t)N); float r = fx_f(&sd), amp = 2500.0f + 15000.0f * r * r * r, tau = (0.0004f + 0.0022f * fx_f(&sd)) * (float)SND_RATE;
+        if (fx_f(&sd) < 0.04f) { amp *= 1.6f; tau *= 2.5f; }
+        int reps = 1 + (fx_f(&sd) < 0.3f);
+        for (int q = 0; q < reps; q++) {
+            int len = (int)(tau * 6.0f); float lp = 0.0f, env = 1.0f, dec = expf(-1.0f / tau);
+            for (int j = 0; j < len; j++) { float w = fx_f(&sd) * 2.0f - 1.0f; lp += 0.3f * (w - lp); b[(at + j) % N] += (w - lp) * amp * env; env *= dec; }
+            at += 300 + (int)(fx_rng(&sd) % 700u); amp *= 0.6f;
+        }
+    }
+    float pk = 1.0f; for (int i = 0; i < N; i++) { float a = fabsf(b[i]); if (a > pk) pk = a; }
+    float g = 26000.0f / pk; for (int i = 0; i < N; i++) { float v = b[i] * g; o[i] = (int16_t)(v > 32000.0f ? 32000 : (v < -32000.0f ? -32000 : (int)v)); }
+    free(b); g_fire_buf = o; g_fire_n = N;
+}
 static void amb_update(float dt, float px, float py, float pz, int dead) {
     if (!g_snd_run || g_snd_stage < 4) return;
     if (strcmp(g_amb_map, cur_map)) { snprintf(g_amb_map, sizeof g_amb_map, "%s", cur_map); amb_cfg_load(cur_map); g_thunder_t = 12.0f + frand() * 30.0f; g_bell_t = 45.0f + frand() * 60.0f; g_thunder_pend = 0;
@@ -15032,10 +15576,12 @@ static void amb_update(float dt, float px, float py, float pz, int dead) {
     { float k = 1.0f - g_amb_water_d / 16.0f; if (k < 0.0f) k = 0.0f; tgt[2] = g_amb_cfg[2] * k; }
     { float best = 99.0f; for (int i = 0; i < nLamps; i++) { if (!lamp_lit(i) || lamp_gone(i)) continue; float dx = lamps_[i].x - px, dy = lamps_[i].y - py, dz = lamps_[i].z - pz, d = sqrtf(dx * dx + dy * dy + dz * dz); if (d < best) best = d; }
       float k = 1.0f - best / 10.0f; if (k < 0.0f) k = 0.0f; tgt[3] = g_amb_cfg[3] * k * k; }
+    int in_ws_ = !strcasecmp(cur_map, "huntersworkshop"), fm_ = g_hfire && (in_ws_ || !strcasecmp(cur_map, "huntersdream")); { static int pf_ = 0; if (pf_ != fm_) { pf_ = fm_; g_vo[1].on = 0; __sync_synchronize(); g_amb[1].cur = 0.0f; } }
+    if (fm_) { float best = 99.0f; for (int k = 0; k < g_nhf && k < 48; k++) { float dx = g_hf[k][0] - px, dy = g_hf[k][1] - py, d = sqrtf(dx * dx + dy * dy); if (d < best) best = d; } float kf = 1.0f - best / 22.0f; if (kf < 0.0f) kf = 0.0f; tgt[1] = in_ws_ ? 0.60f : 0.10f + 0.70f * kf * kf; }      /* fire_crackle: it follows the Dream's music rules (the Dream and the Workshop, and it runs on through the loading screen between them): a faint crackle anywhere in the burning Dream, loud beside the flames, and all around you inside the Workshop */
     for (int i = 0; i < AMB_LOOPS; i++) {
         AmbLoop *A = &g_amb[i]; Voice *V = &g_vo[i];
         A->cur += (tgt[i] - A->cur) * (dt * 1.6f > 1.0f ? 1.0f : dt * 1.6f);
-        if (!V->on) { if (!g_snd_nv[A->slot] || A->cur < 0.003f) continue; V->d = g_snd[A->slot][0].d; V->n = g_snd[A->slot][0].n; V->pos = (double)(frand() * V->n * 0.5f); V->step = 1.0; V->vl = V->vr = 0.0f; V->loop = 1; __sync_synchronize(); V->on = 1; }
+        if (!V->on) { if (i == 1 && fm_) { if (!g_fire_buf) fire_make(); if (!g_fire_buf || A->cur < 0.003f) continue; V->d = g_fire_buf; V->n = g_fire_n; } else { if (!g_snd_nv[A->slot] || A->cur < 0.003f) continue; V->d = g_snd[A->slot][0].d; V->n = g_snd[A->slot][0].n; } V->pos = (double)(frand() * V->n * 0.5f); V->step = 1.0; V->vl = V->vr = 0.0f; V->loop = 1; __sync_synchronize(); V->on = 1; }
         V->vl = V->vr = A->cur;
     }
     if (dead) return;
@@ -15060,7 +15606,7 @@ static void level_unload(void) {
     for (int i = 0; i < nDoors; i++) for (int k = 0; k < doors_[i].nl; k++) { free(doors_[i].lf[k].bk); doors_[i].lf[k].bk = NULL; }
     for (int i = 0; i < nPtc; i++) { free(ptcs[i].t0); ptcs[i].t0 = NULL; } nPtc = 0;      // ptc_lift
     for (int i = 0; i < MAX_LADS; i++) { free(lad_mv[i]); free(lad_bz[i]); lad_mv[i] = NULL; lad_bz[i] = NULL; lad_nmv[i] = 0; lad_dz[i] = 0; lad_up[i] = 0; }      // lever_slide
-    nDoors = nLads = nPicks = nSpawns = nLdrs = nBsp = nElv = nFe = 0; g_nwch = 0; g_gbt_ok = 0; memset(g_wch_have, 0, sizeof g_wch_have); memset(boul, 0, sizeof boul); boul_t = 3.0f; boul_next = 0;
+    nDoors = nLads = nPicks = nSpawns = nLdrs = nBsp = nElv = nFe = 0; g_ep_base = -1; g_nwch = 0; g_gbt_ok = 0; memset(g_wch_have, 0, sizeof g_wch_have); memset(boul, 0, sizeof boul); boul_t = 3.0f; boul_next = 0;
 }
 static int en_have[32];
 static void lever_pull(int k) {      // lever_mesh: play the pull on lever k (the entity spawned for it) and leave it down
@@ -15090,7 +15636,7 @@ typedef struct { const char *map; float x, y, z; int kind; } WinNpc;
 static const WinNpc WINNPC[] = {
     { "gilbert", -39.07f, 68.09f, 29.6f, 0 }, { "fountainplaza", 15.58f, 151.21f, 6.8f, 1 }, { "fountainplaza", -12.39f, 146.62f, 7.87f, 2 },
     { "rabiddogalley", -4.93f, 61.39f, -1.62f, 3 }, { "sewershortcut", -21.86f, 27.23f, 1.87f, 4 }, { "de_basement", -1.47f, 15.11f, 1.12f, 5 } };
-static int g_win_talks[8]; static float g_win_x, g_win_y; static int g_win_who = -1;      // how many times each kind has been talked to this session; where the open conversation is
+static int g_win_talks[8]; static float g_win_x, g_win_y;      // how many times each kind has been talked to this session; where the open conversation is
 static int near_win(float x, float y, float z) {
     for (int i = 0; i < (int)(sizeof WINNPC / sizeof WINNPC[0]); i++) if (!strcasecmp(WINNPC[i].map, cur_map) && !(WINNPC[i].kind == 0 && g_gil_gone) && hypotf(WINNPC[i].x - x, WINNPC[i].y - y) < 2.6f && fabsf(WINNPC[i].z - z) < 3.0f) return i;
     return -1;
@@ -15098,6 +15644,7 @@ static int near_win(float x, float y, float z) {
 static void win_talk(int wi) {
     const WinNpc *W = &WINNPC[wi]; int n = g_win_talks[W->kind]++; g_dlg_n = 0; g_dlg_i = 0; g_dlg_who = -1; memset(g_dlg_spk, 0, sizeof g_dlg_spk);
     for (int i = 0; i < 12; i++) g_dlg_snd[i] = -1;
+    g_gl_ask = -1;
     g_win_x = W->x; g_win_y = W->y; g_win_who = W->kind;
     #define L_(t) g_dlg[g_dlg_n++] = (t)
     if (W->kind == 0) {      // Gilbert: he talks to you through the window; the first time he gives you the key to the estate's first floor
@@ -15119,10 +15666,9 @@ static void win_talk(int wi) {
         g_dlg_name = "Little Girl";
         int br = 0; for (int i = 0; i < MAX_INV; i++) if (g_inv[i].n > 0 && (ci_has(g_inv[i].key, "brooch") || ci_has(g_inv[i].label, "brooch"))) { br = i + 1; break; }
         if (br) { g_inv[br - 1].n--; L_("...Was it really her?"); L_("...Mummy... mummy..."); L_("Don't leave me alone..."); L_("..."); say("Gave the brooch to the little girl"); }
-        else if (n == 0 && !inv_have("MusicBox")) {
-            L_("Oh, hello kind hunter."); L_("Are you a hunter?"); L_("Then, please, will you look for my mum?"); L_("Really? Oh, thank you!"); L_("My mum wears a red jeweled brooch.");
+        else if (!(g_story & 128) && !inv_have("MusicBox")) {      /* she asks; X helps (the rest of her talk, and the Music Box), O refuses (just her goodbye, and she asks again next time) */
+            L_("Oh, hello kind hunter."); L_("Are you a hunter?"); L_("Then, please, will you look for my mum?"); g_gl_ask = 2; L_("Really? Oh, thank you!"); L_("My mum wears a red jeweled brooch.");
             L_("If you find my mum, give her this music box."); L_("And when daddy forgets us we play it for him so he remembers."); L_("Thanks for chatting."); L_("Take care, on your hunt.");
-            inv_add("MusicBox", "MUSIC BOX", 2, 1); say("Received Music Box"); snd_play(S_PICKUP, 1.0f);
         } else { L_("Can you look for my mum?"); L_("My m-mum wears a red jeweled brooch."); L_("Oh, and if you find her, give her that music box I gave you."); L_("Please, I know you can do it."); L_("Take care, on your hunt."); }
     } else if (W->kind == 2) {      // the laughing resident
         g_dlg_name = "Resident";
@@ -15182,10 +15728,10 @@ static void npc_talk(int i) {      // Eileen the Crow: what she says depends on 
         else switch (doll_rep++ % 4) {      /* only her voiced lines */
             case 0: g_dlg[g_dlg_n++] = "Welcome home, good hunter."; break;
             case 1: g_dlg[g_dlg_n++] = "Did you speak with Gehrman?"; g_dlg[g_dlg_n++] = "He was a hunter long, long ago."; break;
-            case 2: g_dlg[g_dlg_n++] = "Ahh, the little ones, inhabitants of the dream..."; g_dlg[g_dlg_n++] = "They find hunters like yourself..."; g_dlg[g_dlg_n++] = "But still, aren't they sweet?"; g_dlg[g_dlg_n++] = "Over time, countless hunters have visited this dream."; break;
+            case 2: g_dlg[g_dlg_n++] = "Ahh, the little ones, inhabitants of the dream. They find hunters like yourself..."; g_dlg[g_dlg_n++] = "But still, aren't they sweet? Over time, countless hunters have visited this dream."; break;      /* doll_little: two boxes, one per voice clip (doll_9 ends after 'hunters like yourself'; doll_10 is the rest) */
             default: g_dlg[g_dlg_n++] = "May you find your worth in the waking world."; break;
         }
-        { static const struct { const char *t; int s; } DV_[] = { { "Hello, good hunter.", S_DL_1 }, { "I am a doll, here", S_DL_2 }, { "Honourable hunter, pursue", S_DL_3 }, { "and I will channel", S_DL_4 }, { "Welcome home, good hunter.", S_DL_5 }, { "Did you speak with Gehrman", S_DL_6 }, { "He was a hunter long", S_DL_7 }, { "Hunters have told me", S_DL_8 }, { "Ahh, the little ones", S_DL_9 }, { "They find hunters", S_DL_14 }, { "But still, aren't they sweet", S_DL_10 }, { "Over time, countless", S_DL_15 }, { "I do love you.", S_DL_11 }, { "Of course... Isn't that", S_DL_12 }, { "May you find your worth", S_DL_13 } };      /* doll_voice: her lines (snd/doll_1_1.wav ... doll_13_1.wav, cut from the all-dialogues recording); a line with no clip on the card stays silent */
+        { static const struct { const char *t; int s; } DV_[] = { { "Hello, good hunter.", S_DL_1 }, { "I am a doll, here", S_DL_2 }, { "Honourable hunter, pursue", S_DL_3 }, { "and I will channel", S_DL_4 }, { "Welcome home, good hunter.", S_DL_5 }, { "Did you speak with Gehrman", S_DL_6 }, { "He was a hunter long", S_DL_7 }, { "Hunters have told me", S_DL_8 }, { "Ahh, the little ones", S_DL_9 }, { "They find hunters", S_DL_14 }, { "But still, aren't they sweet", S_DL_10 },  { "Over time, countless", S_DL_15 }, { "I do love you.", S_DL_11 }, { "Of course... Isn't that", S_DL_12 }, { "May you find your worth", S_DL_13 } };      /* doll_voice: her lines (snd/doll_1_1.wav ... doll_13_1.wav, cut from the all-dialogues recording); a line with no clip on the card stays silent */
           for (int k = 0; k < g_dlg_n; k++) { g_dlg_snd[k] = -1; for (unsigned q_ = 0; q_ < sizeof DV_ / sizeof DV_[0]; q_++) if (!strncmp(g_dlg[k], DV_[q_].t, strlen(DV_[q_].t))) g_dlg_snd[k] = DV_[q_].s; } }
         g_dlg_open = 1; g_dlg_i = 0; dlg_voice(); return;
     }
@@ -15366,10 +15912,11 @@ static void hard_extras(void) {      /* hard_extras: the blood moon puts more cr
         gcx[ng_] = sx / m; gcy[ng_] = sy / m; gcz[ng_] = sz / m; gsz[ng_] = m; grp[ng_] = i; ng_++;
     }
     int ntroll_ok = en_have[7], nwolf_ok = en_have[5], added = 0;
+    int cap_ = !strcasecmp(cur_map, "rabiddogalley") ? 1 : 99;      /* Rabid Dog Alley: one extra creature only, in every tier and cycle */
     for (int pass = 1; pass <= 2; pass++) {      /* pass 1 = tier 1 (and every cycle), pass 2 only from the last hour on, or from the third cycle: slot order of pass 1 never changes */
         if (pass == 2 && !(tier >= 2 || g_ng >= 2)) break;
         for (int k = 0; k < ng_; k++) {
-            if (n_en >= MAX_ENEMIES - 2) break;
+            if (n_en >= MAX_ENEMIES - 2 || added >= cap_) break;
             int crowd = 0; for (int j = 0; j < n_en; j++) if (hx_ord(ENS[j].type)) { float dx = ENS[j].hx - gcx[k], dy = ENS[j].hy - gcy[k]; if (dx * dx + dy * dy < 14.0f * 14.0f) crowd++; }
             if (crowd >= 5) continue;      /* already too many in this room */
             int pick_troll = ntroll_ok && (!nwolf_ok || (hx_rng(&rg) & 1));
@@ -15384,7 +15931,142 @@ static void hard_extras(void) {      /* hard_extras: the blood moon puts more cr
     }
     if (added) { char t_[96]; snprintf(t_, sizeof t_, "hard tier %d (cycle %d): %d extra creatures, %d on the map", tier, g_ng + 1, added, n_en); maplog("%s%s", t_, ""); }
 }
+/* ---- obj_editor ---- */
+static int oe_find(int inst) { for (int k = 0; k < g_noe; k++) if (g_oe[k].inst == inst && g_oe[k].k != 'X') return k; return -1; }
+static int oe_by_pos(const float *o) {      /* the map's own instance first placed at o (within 5 cm) */
+    int best = -1; float bd = 0.05f;
+    for (uint32_t i = 0; i < g_ninst0; i++) { float d = fabsf(g_inst0[i].m[12] - o[0]) + fabsf(g_inst0[i].m[13] - o[1]) + fabsf(g_inst0[i].m[14] - o[2]); if (d < bd) { bd = d; best = (int)i; } }
+    return best;
+}
+static const float *oe_base(int i) {      /* how the map placed it (a copy: how the map placed its source) */
+    if ((uint32_t)i < g_ninst0) return g_inst0[i].m;
+    for (int k = 0; k < g_noe; k++) if ((g_oe[k].k == 'C' || g_oe[k].k == 'X') && g_oe[k].inst == i && (uint32_t)g_oe[k].src < g_ninst0) return g_inst0[g_oe[k].src].m;
+    return NULL;
+}
+static void oe_matrix(int i, const float *p, float yaw) {
+    const float *b = oe_base(i); if (!b) return; float c = cosf(yaw), sn = sinf(yaw), *m = insts[i].m;
+    for (int col = 0; col < 3; col++) { float x = b[col * 4], y = b[col * 4 + 1]; m[col * 4] = c * x - sn * y; m[col * 4 + 1] = sn * x + c * y; m[col * 4 + 2] = b[col * 4 + 2]; m[col * 4 + 3] = 0.0f; }
+    m[12] = p[0]; m[13] = p[1]; m[14] = p[2]; m[15] = 1.0f;
+}
+static void oe_col_move(uint32_t cs, uint32_t cc, const float *p0, float y0, const float *p1, float y1) {      /* its collision triangles from (p0, y0) to (p1, y1) */
+    float c = cosf(y1 - y0), sn = sinf(y1 - y0);
+    for (uint32_t t = cs; t < cs + cc && t < (uint32_t)world.ntris; t++) { float *v = world.tris[t].v; if (v[2] < -9000.0f) continue;
+        for (int k = 0; k < 3; k++) { float x = v[k * 3] - p0[0], y = v[k * 3 + 1] - p0[1], z = v[k * 3 + 2] - p0[2]; v[k * 3] = c * x - sn * y + p1[0]; v[k * 3 + 1] = sn * x + c * y + p1[1]; v[k * 3 + 2] = z + p1[2]; } }
+}
+static void oe_col_rebuild(void) { ColTri *t = world.tris; int n = world.ntris; free(world.cellStart); free(world.items); cw_build(&world, t, n); }
+static int oe_entry(int i) {      /* the edit for instance i (made when it is first touched) */
+    int k = oe_find(i); if (k >= 0) return k;
+    if (g_noe >= OE_MAX || (uint32_t)i >= g_ninst0) return -1;
+    ObjEd *e = &g_oe[g_noe]; memset(e, 0, sizeof *e); e->k = 'M'; e->inst = i; e->src = i;
+    for (int a = 0; a < 3; a++) e->o[a] = e->p[a] = e->cp[a] = g_inst0[i].m[12 + a];
+    if (g_icr && (uint32_t)i < g_nicr) { e->cs = g_icr[i * 2]; e->cc = g_icr[i * 2 + 1]; }
+    return g_noe++;
+}
+static void oe_commit(int k, int rebuild) {      /* its collision (and a barrel's hit box) follows it */
+    ObjEd *e = &g_oe[k]; if (e->k == 'D' || e->k == 'X') return;
+    float dx = e->p[0] - e->cp[0], dy = e->p[1] - e->cp[1], dz = e->p[2] - e->cp[2];
+    if (fabsf(dx) + fabsf(dy) + fabsf(dz) + fabsf(e->yaw - e->cyaw) < 1e-5f) return;
+    for (int b = 0; b < g_nbrk; b++) if (g_brk[b].inst == e->inst) { g_brk[b].cx += dx; g_brk[b].cy += dy; g_brk[b].z0 += dz; }
+    if (e->cc) { oe_col_move(e->cs, e->cc, e->cp, e->cyaw, e->p, e->yaw); if (rebuild) oe_col_rebuild(); }
+    memcpy(e->cp, e->p, sizeof e->cp); e->cyaw = e->yaw;
+}
+static void oe_set(int k, const float *p, float yaw) { ObjEd *e = &g_oe[k]; memcpy(e->p, p, sizeof e->p); e->yaw = yaw; oe_matrix(e->inst, e->p, e->yaw); }
+static int oe_copy(int src, const float *p, float yaw, int rebuild) {      /* a new object, the same as the map's instance src, at p turned yaw */
+    if (g_noe >= OE_MAX || (uint32_t)src >= g_ninst0) return -1;
+    Instance *ni = realloc(insts, ((size_t)nInst + 1) * sizeof(Instance)); if (!ni) return -1; insts = ni;
+    int j = (int)nInst++; insts[j].draw = g_inst0[src].draw;
+    ObjEd *e = &g_oe[g_noe++]; memset(e, 0, sizeof *e); e->k = 'C'; e->inst = j; e->src = src;
+    for (int a = 0; a < 3; a++) e->o[a] = g_inst0[src].m[12 + a];
+    memcpy(e->p, p, sizeof e->p); e->yaw = yaw; oe_matrix(j, e->p, e->yaw);
+    uint32_t scs = 0, scc = 0; float sp[3], sy = 0.0f; for (int a = 0; a < 3; a++) sp[a] = e->o[a];
+    if (g_icr && (uint32_t)src < g_nicr) { scs = g_icr[src * 2]; scc = g_icr[src * 2 + 1]; }
+    { int ks = oe_find(src); if (ks >= 0) { if (g_oe[ks].k == 'D') scc = 0; else { memcpy(sp, g_oe[ks].cp, sizeof sp); sy = g_oe[ks].cyaw; } } }
+    if (scc && scs + scc <= (uint32_t)world.ntris) {      /* its collision: the source's triangles, copied to the end and moved */
+        ColTri *nt = realloc(world.tris, ((size_t)world.ntris + scc) * sizeof(ColTri));
+        if (nt) { memcpy(nt + world.ntris, nt + scs, scc * sizeof(ColTri)); world.tris = nt; e->cs = (uint32_t)world.ntris; e->cc = scc; world.ntris += (int)scc;
+            memcpy(e->cp, sp, sizeof sp); e->cyaw = sy; oe_col_move(e->cs, e->cc, e->cp, e->cyaw, e->p, e->yaw); memcpy(e->cp, e->p, sizeof e->cp); e->cyaw = e->yaw;
+            if (rebuild) oe_col_rebuild(); }
+    }
+    return j;
+}
+static void oe_delete(int i) {
+    int k = oe_entry(i); if (k < 0) return; ObjEd *e = &g_oe[k];
+    oe_commit(k, 0); e->k = e->k == 'C' ? 'X' : 'D';
+    if (e->cc && !e->bk) { e->bk = malloc((size_t)e->cc * sizeof(ColTri)); if (e->bk) memcpy(e->bk, world.tris + e->cs, (size_t)e->cc * sizeof(ColTri)); }
+    for (uint32_t t = e->cs; t < e->cs + e->cc && t < (uint32_t)world.ntris; t++) { float *v = world.tris[t].v; v[0] = 0; v[1] = 0; v[2] = -9999; v[3] = 0.01f; v[4] = 0; v[5] = -9999; v[6] = 0; v[7] = 0.01f; v[8] = -9999; }
+    for (int b = 0; b < g_nbrk; b++) if (g_brk[b].inst == i) { free(g_brk[b].bk); for (int q = b; q + 1 < g_nbrk; q++) g_brk[q] = g_brk[q + 1]; g_nbrk--; break; }      /* a deleted barrel is gone for good */
+    if (e->k == 'D') g_oe_lastdel = k;
+}
+static void oe_undelete(int k) {
+    ObjEd *e = &g_oe[k]; if (e->k != 'D') return; e->k = 'M';
+    if (e->bk) { memcpy(world.tris + e->cs, e->bk, (size_t)e->cc * sizeof(ColTri)); free(e->bk); e->bk = NULL; }
+    oe_col_rebuild();
+}
+static float oe_bottom(int k) {      /* the lowest point of its collision (or of its bounding sphere) */
+    ObjEd *e = &g_oe[k]; float z = 1e30f;
+    for (uint32_t t = e->cs; t < e->cs + e->cc && t < (uint32_t)world.ntris; t++) { const float *v = world.tris[t].v; if (v[2] < -9000.0f) continue; for (int a = 0; a < 3; a++) if (v[a * 3 + 2] < z) z = v[a * 3 + 2]; }
+    if (z > 1e29f) { const float *m = insts[e->inst].m; const Drawable *d = &draws[insts[e->inst].draw]; float sc = sqrtf(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]); z = m[2] * d->bc[0] + m[6] * d->bc[1] + m[10] * d->bc[2] + m[14] - d->br * sc; }
+    return z;
+}
+static void oe_drop(int k) {      /* set it on the floor under it (its own collision is lifted out of the way while looking) */
+    ObjEd *e = &g_oe[k]; oe_commit(k, 1); float bz = oe_bottom(k), gz = 0.0f;
+    for (uint32_t t = e->cs; t < e->cs + e->cc && t < (uint32_t)world.ntris; t++) { float *v = world.tris[t].v; if (v[2] > -9000.0f) { v[2] += 20000.0f; v[5] += 20000.0f; v[8] += 20000.0f; } }
+    int ok = cw_floor(&world, e->p[0], e->p[1], bz + 1.0f, &gz);
+    for (uint32_t t = e->cs; t < e->cs + e->cc && t < (uint32_t)world.ntris; t++) { float *v = world.tris[t].v; if (v[2] > 9000.0f) { v[2] -= 20000.0f; v[5] -= 20000.0f; v[8] -= 20000.0f; } }
+    if (!ok) { say("NO FLOOR UNDER IT"); return; }
+    float p[3] = { e->p[0], e->p[1], e->p[2] + (gz - bz) }; oe_set(k, p, e->yaw); oe_commit(k, 1);
+}
+static void oe_save(const char *map) {
+    char pth[160]; snprintf(pth, sizeof pth, "ux0:data/bbpsx/objedit_%s.txt", map); int n = 0;
+    FILE *f = fopen(pth, "w"); if (!f) return;
+    for (int k = 0; k < g_noe; k++) { const ObjEd *e = &g_oe[k];
+        if (e->k == 'M' && fabsf(e->p[0] - e->o[0]) + fabsf(e->p[1] - e->o[1]) + fabsf(e->p[2] - e->o[2]) + fabsf(e->yaw) < 1e-4f) continue;      /* (back where the map had it) */
+        if (e->k == 'M' || e->k == 'C') { fprintf(f, "%c %.3f %.3f %.3f %.3f %.3f %.3f %.4f\n", e->k, e->o[0], e->o[1], e->o[2], e->p[0], e->p[1], e->p[2], e->yaw); n++; }
+        else if (e->k == 'D') { fprintf(f, "D %.3f %.3f %.3f\n", e->o[0], e->o[1], e->o[2]); n++; } }
+    fclose(f); if (!n) remove(pth);
+}
+static void oe_line(const char *ln) {
+    char c = 0; float o[3], p[3] = { 0, 0, 0 }, yaw = 0.0f; int nr = sscanf(ln, " %c %f %f %f %f %f %f %f", &c, &o[0], &o[1], &o[2], &p[0], &p[1], &p[2], &yaw);
+    if (nr < 4) return; int i = oe_by_pos(o);
+    if (i < 0) { char t_[120]; snprintf(t_, sizeof t_, "objedit: nothing at %.2f %.2f %.2f any more (line skipped)", o[0], o[1], o[2]); maplog("%s%s", t_, ""); return; }
+    if (c == 'M' && nr >= 8) { int k = oe_entry(i); if (k >= 0) { oe_set(k, p, yaw); oe_commit(k, 0); } }
+    else if (c == 'C' && nr >= 8) oe_copy(i, p, yaw, 0);
+    else if (c == 'D') oe_delete(i);
+}
+static void oe_load(const char *map) {      /* the map's object edits: the card's file, else the ones baked into the game */
+    if (g_oe_applied || !g_inst0) return; g_oe_applied = 1;
+    char pth[160]; snprintf(pth, sizeof pth, "ux0:data/bbpsx/objedit_%s.txt", map); FILE *f = fopen(pth, "r");
+    if (f) { char ln[200]; while (fgets(ln, sizeof ln, f)) oe_line(ln); fclose(f); }
+    else { const char *d = def_text(OBJ_DEF, map); if (d) while (*d) { char ln[200]; size_t n = 0; while (*d && *d != '\n' && n < sizeof ln - 1) ln[n++] = *d++; ln[n] = 0; if (*d == '\n') d++; oe_line(ln); } }
+    if (g_noe) { oe_col_rebuild(); char t_[120]; snprintf(t_, sizeof t_, "objedit %s: %d objects moved / copied / deleted%s", map, g_noe, g_icr ? "" : " (no ICR1 in the interact file: re-convert the map so their collision moves too)"); maplog("%s%s", t_, ""); }
+}
+/* ---- enemy_placer ---- */
+static const char *const EP_NAME[] = { "HUNTSMAN CLEAVER", "HUNTSMAN SABRE", "HUNTSMAN SHIELD AND TORCH", "HUNTSMAN TORCH AND AXE", "HUNTSMAN RIFLE", "RAT", "CARRION CROW", "WEREWOLF", "RABID DOG", "TROLL", "DOG RAT", "CROW DOG", "GIANT PIG", "WERE PIG", "WHEELCHAIR MAN" };
+static const int EP_CODE[] = { 3, 8, 9, 10, 11, 1, 2, 5, 6, 7, 12, 14, 15, 16, 17 };
+#define EP_NK ((int)(sizeof EP_CODE / sizeof EP_CODE[0]))
+static const char *ep_name(int code) { for (int k = 0; k < EP_NK; k++) if (EP_CODE[k] == code) return EP_NAME[k]; return "CREATURE"; }
+static void ep_line(const char *ln) { EnPl e; if (g_nep < EP_MAX && sscanf(ln, "%d %f %f %f %f", &e.type, &e.x, &e.y, &e.z, &e.yaw) == 5) g_ep[g_nep++] = e; }
+static void ep_load(const char *map) {      /* the creatures added to this map: the card's file, else the ones baked into the game */
+    if (!strcmp(g_ep_map, map)) return; snprintf(g_ep_map, sizeof g_ep_map, "%s", map); g_nep = 0; g_ep_sel = -1;
+    char pth[160]; snprintf(pth, sizeof pth, "ux0:data/bbpsx/enemies_%s.txt", map); FILE *f = fopen(pth, "r");
+    if (f) { char ln[160]; while (fgets(ln, sizeof ln, f)) ep_line(ln); fclose(f); }
+    else { const char *d = def_text(ENM_DEF, map); if (d) while (*d) { char ln[160]; size_t n = 0; while (*d && *d != '\n' && n < sizeof ln - 1) ln[n++] = *d++; ln[n] = 0; if (*d == '\n') d++; ep_line(ln); } }
+    if (g_nep) { char t_[80]; snprintf(t_, sizeof t_, "enemies %s: %d placed creatures added", map, g_nep); maplog("%s%s", t_, ""); }
+}
+static void ep_save(void) {
+    char pth[160]; snprintf(pth, sizeof pth, "ux0:data/bbpsx/enemies_%s.txt", cur_map);
+    if (!g_nep) { remove(pth); return; }
+    FILE *f = fopen(pth, "w"); if (!f) return;
+    for (int i = 0; i < g_nep; i++) fprintf(f, "%d %.3f %.3f %.3f %.4f\n", g_ep[i].type, g_ep[i].x, g_ep[i].y, g_ep[i].z, g_ep[i].yaw);
+    fclose(f);
+}
+static void ep_spawns(void) {      /* the map's own creature placements, then the added ones (each rebuild starts again from the map's own) */
+    if (g_ep_base < 0) g_ep_base = nSpawns; else nSpawns = g_ep_base;
+    if (strcmp(g_ep_map, cur_map)) ep_load(cur_map);
+    for (int i = 0; i < g_nep && nSpawns < MAX_SPAWNS; i++) { Spawn sp; sp.x = g_ep[i].x; sp.y = g_ep[i].y; sp.z = g_ep[i].z; sp.yaw = g_ep[i].yaw; sp.type = g_ep[i].type; spawns[nSpawns++] = sp; }
+}
 static void setup_enemies(void) {                 // (re)build the enemy list from this map's creature placements
+    ep_spawns();      /* enemy_placer */
     rom_assets();      /* rom_fight: load or free her models first */
     g_amyg_on = rom_map() && (rl_map() ? g_rom_have : (moon_map() ? g_moon_have : g_amg_have)); if (moon_map()) { g_moon_form = 0; { FILE *mf_ = fopen("ux0:data/bbpsx/moon_phase.txt", "r"); if (mf_) { int v_ = 0; if (fscanf(mf_, "%d", &v_) == 1 && v_ == 2) g_moon_form = 1; fclose(mf_); } } g_moon_start = g_moon_form; } if (cb_map() && (cb_ok || g_amg_have || g_moon_have || g_rom_have)) cb_init();      // rom_arena: the Cleric Beast's phase table is rebuilt for whichever model this arena uses
     for (int i = 0; i < n_en; i++) { free(ENS[i].ch.skinned); free(ENS[i].ch.pose); free(ENS[i].ch.tmp); }
@@ -15436,6 +16118,7 @@ static void setup_enemies(void) {                 // (re)build the enemy list fr
     if (!strcasecmp(cur_map, "huntersdream") && en_have[22] && !(GH_ALIVE && GH_READY && gh_ok)) for (int i = 0; i < nSpawns && n_en < MAX_ENEMIES; i++) if (spawns[i].type == 25) {      // gehrman_npc: Gehrman waits in the Hunter's Dream
         ENS[n_en].type = 22; ENS[n_en].fixed = 1; ENS[n_en].hx = spawns[i].x; ENS[n_en].hy = spawns[i].y; ENS[n_en].hz = spawns[i].z; ENS[n_en].hyaw = spawns[i].yaw;
         if (!file_exists_("ux0:data/bbpsx/npc_spawn.txt")) { float gz_ = 0.0f; ENS[n_en].hx = 19.8f; ENS[n_en].hy = -11.2f; ENS[n_en].hz = cw_floor(&world, 19.8f, -11.2f, 3.0f, &gz_) ? gz_ : ENS[n_en].hz; { char t_[80]; snprintf(t_, sizeof t_, "npc_glow: Gehrman at 19.8 -11.2 z %.2f", ENS[n_en].hz); maplog("%s%s", t_, ""); } }      // npc_glow: the glow marker under him in the Dream
+        fl_room(n_en);      /* floor_lamps: he moves aside for the lantern on his glow marker */
         g_ghn_slot = n_en; g_ghn_pos[0] = ENS[n_en].hx; g_ghn_pos[1] = ENS[n_en].hy; g_ghn_pos[2] = ENS[n_en].hz;
         if (!GH_ALIVE) ENS[n_en].hz = -300.0f;      // gh_puff: he is dead for good - out of sight and out of reach until the bosses are called back
         n_en++;
@@ -15443,6 +16126,7 @@ static void setup_enemies(void) {                 // (re)build the enemy list fr
     if (!strcasecmp(cur_map, "huntersdream")) { int n24_ = 0; for (int i = 0; i < nSpawns; i++) if (spawns[i].type == 24) n24_++; char t_[100]; snprintf(t_, sizeof t_, "doll_diag: model=%d spawns24=%d n_en=%d", en_have[21], n24_, n_en); maplog("%s%s", t_, ""); }      // doll_diag
     if (!strcasecmp(cur_map, "huntersdream") && en_have[21]) for (int i = 0; i < nSpawns && n_en < MAX_ENEMIES; i++) if (spawns[i].type == 24) {      // doll_npc: the Doll waits in the Hunter's Dream
         ENS[n_en].type = 21; ENS[n_en].fixed = 1; ENS[n_en].hx = 6.75f; ENS[n_en].hy = -12.95f; ENS[n_en].hz = 1.47f;      /* npc_glow: on the glow marker */ { float gz_ = 0.0f; cw_floor(&world, 6.75f, -12.95f, 2.3f, &gz_); { char t_[80]; snprintf(t_, sizeof t_, "doll_pos: floor z %.2f (pinned at %.2f)", gz_, ENS[n_en].hz); maplog("%s%s", t_, ""); } }      /* doll_pos: where she stands now, on whatever floor is there */ ENS[n_en].hyaw = atan2f(spawnY - ENS[n_en].hy, spawnX - ENS[n_en].hx); n_en++;      // doll_face: she faces where the Hunter wakes up
+        fl_room(n_en - 1);      /* floor_lamps: she moves aside for the lantern on her glow marker */
     }
     g_eil_dd = 0; if (!strcasecmp(cur_map, "drydock") && en_have[19] && !gas_night() && g_eil_state < 2) for (int i = 0; i < nSpawns && n_en < MAX_ENEMIES; i++) if (spawns[i].type == 19) {      // eileen_npc: Eileen the Crow waits at the Drydock
         ENS[n_en].type = 19; ENS[n_en].fixed = 1; ENS[n_en].hx = spawns[i].x; ENS[n_en].hy = spawns[i].y; ENS[n_en].hz = spawns[i].z; ENS[n_en].hyaw = spawns[i].yaw; n_en++;
@@ -15572,7 +16256,7 @@ static void save_write(int force) {
     memcpy(last_written, mstate, sizeof mstate); last_es = es; have_last = 1;
 }
 static void save_load(void) {
-    char sp_[96]; slot_file(sp_, sizeof sp_, "save", "bin", g_slot); FILE *f = fopen(sp_, "rb"); if (!f) { g_intro_new = 1; maplog("save.bin: none found%s%s", "", ""); g_rom_seen = 0; g_gh_beaten = 0; g_shop_unl = 0; g_story = 0; g_moon_seen = 0; { char sq_[96]; slot_file(sq_, sizeof sq_, "story", "txt", g_slot); remove(sq_); }      /* (a new hunter starts with no story: an erased hunter's story.txt used to be read back, which opened the travel list's Moonside Lake and Byrgenwerth in a new game) */ amg_dead_set(0); g_amg_rez = 0; { char lq_[96]; slot_file(lq_, sizeof lq_, "ladders", "txt", g_slot); remove(lq_); g_lad_ndone = 0; }      /* (a new hunter starts with every ladder up and every lever unpulled, even if an erased one left its file behind) */ memset(g_istore, 0, sizeof g_istore); for (int i = 0; i < 12; i++) g_wown[i] = i == 3; for (int i = 0; i < 4; i++) g_eq[i] = -1; g_eq_r = 0; g_eq_l = 2; g_start_vials = g_start_bullets = 0; g_gift_taken[0] = g_gift_taken[1] = 0; inv_add("HuntersMarkBold", "HUNTERS MARK", 2, 1); return; }      // hunters_mark_start: one mark in the bag of a new hunter      // starter_kit: a new game has nothing but fists, no vials and no bullets
+    char sp_[96]; slot_file(sp_, sizeof sp_, "save", "bin", g_slot); FILE *f = fopen(sp_, "rb"); if (!f) { g_intro_new = 1; maplog("save.bin: none found%s%s", "", ""); g_rom_seen = 0; g_gh_beaten = 0; g_shop_unl = 0; g_story = 0; g_moon_seen = 0; { char sq_[96]; slot_file(sq_, sizeof sq_, "story", "txt", g_slot); remove(sq_); slot_file(sq_, sizeof sq_, "storyb", "txt", g_slot); remove(sq_); }      /* (a new hunter starts with no story: an erased hunter's story.txt used to be read back, which opened the travel list's Moonside Lake and Byrgenwerth in a new game) */ amg_dead_set(0); g_amg_rez = 0; { char lq_[96]; slot_file(lq_, sizeof lq_, "ladders", "txt", g_slot); remove(lq_); g_lad_ndone = 0; }      /* (a new hunter starts with every ladder up and every lever unpulled, even if an erased one left its file behind) */ memset(g_istore, 0, sizeof g_istore); for (int i = 0; i < 12; i++) g_wown[i] = i == 3; for (int i = 0; i < 4; i++) g_eq[i] = -1; g_eq_r = 0; g_eq_l = 2; g_start_vials = g_start_bullets = 0; g_gift_taken[0] = g_gift_taken[1] = 0; inv_add("HuntersMarkBold", "HUNTERS MARK", 2, 1); return; }      // hunters_mark_start: one mark in the bag of a new hunter      // starter_kit: a new game has nothing but fists, no vials and no bullets
     uint32_t hdr[3] = { 0, 0, 0 };
     if (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == 0x31534242u && hdr[1] == sizeof(MapState) && hdr[2] == MAX_MAPS && fread(mstate, sizeof mstate, 1, f) == 1) {
         EchoSave es; memset(&es, 0, sizeof es);
@@ -15643,6 +16327,8 @@ static void lastpos_write(const char *m, float x, float y, float z, float w) {
     fprintf(f, "%s %.3f %.3f %.3f %.4f\n", m, x, y, z, w); fclose(f);
     snprintf(lm, sizeof lm, "%s", m); lx = x; ly = y;
 }
+static int fight_lamp_off(void) { return g_eil_state == 1; }      /* fight_lamp: the Tomb of Oedon lantern is dead while Henryk and Eileen fight there (any ending, Eileen killed or friendly again, turns it back on) */
+static void lamp_off_pop(void) { g_lampoff_t = 2.6f; snd_play(S_UIBAD, 0.8f); maplog("lantern: not functional (fight)%s%s", "", ""); }
 static void wm_build(void) {      // read the lantern list out of every linked map's interact file
     g_wm_n = 0;
     if (g_lit_n == 0) {      // no lantern lit yet (a Hunter's Mark used at the very start): the clinic sickroom's lantern counts as lit, so the tombstone has a way out
@@ -15695,6 +16381,7 @@ static int lamp_stand(float *x, float *y, float *z) {       // a spot next to th
 }
 // The lock rules of the game's own door Blueprint (E_WhichDoorState): 0 open, 1 unlocked, 2 locked (needs its key), 3 locked from inside, 4 locked from outside, 5 locked by a device.
 // 3 / 4 are the one-way doors: "Does not open from this side". "Inside" is the back of the door (the side opposite its forward arrow). free_doors.txt on the Vita switches all of this off.
+static int g_cw_door = -1;      /* cw_door: the chapel door that leads to the courtyard (-1 = none) */
 static int g_doors_free = -1;
 static int chapel_gate_door(const Door *D);
 static int chapel_ok_(void);      /* the gate at the top of the Gascoigne arena's stairs (the one that leads to the Oedon Chapel): found by its position OR as the door standing in front of the loader that goes to the chapel */
@@ -15712,6 +16399,7 @@ static int door_try(Door *D, float px, float py) {
         if (!(g_story & 16)) { g_story |= 16; story_save(); }      /* chapel_gate_open: from now on it stands open */
         return 1;
     }
+    if (!strcasecmp(cur_map, "oedonchapel") && g_cw_door >= 0 && D == &doors_[g_cw_door]) { if (D->st != 0 && D->st != 1) D->st = 1; return 1; }      /* cw_door: the far door opens onto the courtyard */
     if (!g_doors_free && !strcasecmp(cur_map, "oedonchapel")) { D->st = 2; say("LOCKED"); snd_play(S_UIBAD, 0.8f); return 0; }      /* chapel_doors: none of the chapel's doors can be opened */
     if (!g_doors_free && !strcasecmp(cur_map, "huntersdream") && D->st >= 2 && D->st != 255) {      // gehrman_boss: the Dream's one locked door (the garden gate) opens once Gilbert is dead
         if (!g_gb_dead) { say("LOCKED"); snd_play(S_UIBAD, 0.8f); { char dl_[140]; snprintf(dl_, sizeof dl_, "door refused: %s at %.1f %.1f, state %d, key '%s'", cur_map, D->cx, D->cy, D->st, D->key); maplog("%s%s", dl_, ""); } return 0; }
@@ -15744,6 +16432,7 @@ static void doors_start_open(void) {                  // doors the designers pla
     for (int i = 0; i < nDoors; i++) {
         Door *D = &doors_[i];
         if (!strcasecmp(cur_map, "oedonchapel") && !g_doors_free) { if (D->open) door_close(D); D->st = 2; continue; }      /* chapel_doors: every door in the Oedon Chapel stands shut and locked */
+        if (!strcasecmp(cur_map, "cw_courtyard") && D->st == 255) D->st = 0;      /* cw_door_open: the courtyard's chapel doors (no state of their own) stand open whenever you arrive */
         if (D->st != 0 || D->open) continue;
         { int keep_ = 0; for (size_t q = 0; q < sizeof DOOR_SHUT / sizeof DOOR_SHUT[0]; q++) if (!strcasecmp(cur_map, DOOR_SHUT[q].map) && hypotf(D->cx - DOOR_SHUT[q].x, D->cy - DOOR_SHUT[q].y) < 5.0f && fabsf(D->zc - DOOR_SHUT[q].z) < 4.0f) keep_ = 1;
           if (keep_) { D->st = 1; { char t_[100]; snprintf(t_, sizeof t_, "door %d kept shut (%.1f %.1f %.1f)", i, D->cx, D->cy, D->zc); maplog("%s%s", t_, ""); } continue; } }      // doors_shut
@@ -16024,7 +16713,8 @@ static int sky_dream_fill(uint8_t *px, int w, int h) {
 static void sky_load(const char *name) {
     sky_free(); g_moon_aim = 1;
     { int in_ = map_interior(name); if (!g_crackdbg) { if (in_) { float bg_[3] = { 0.0f, 0.0f, 0.0f }; FILE *bf_ = fopen("ux0:data/bbpsx/interior_bg.txt", "r"); if (bf_) { float a_, b_, c_; if (fscanf(bf_, "%f %f %f", &a_, &b_, &c_) == 3) { bg_[0] = a_; bg_[1] = b_; bg_[2] = c_; } fclose(bf_); } glClearColor(bg_[0], bg_[1], bg_[2], 1.0f); } else if (!strcasecmp(name, "romarena")) glClearColor(0.17f, 0.21f, 0.27f, 1.0f); else glClearColor(0.07f, 0.06f, 0.09f, 1.0f); } if (in_) return; }      // black_sky: no sky indoors, a black background
-    story_load(); if (!strcasecmp(name, "oedonchapel") && !(g_story & 8)) { g_story |= 8; story_save(); }
+    story_load(); if (!g_ng && (g_gh_beaten || g_gh_dead) && !(g_story & 4)) { g_story |= 4 | 2 | 32; story_save(); maplog("story: Gehrman was beaten but the story file lost Rom - blood moon restored%s%s", "", ""); }      /* story_repair: a save where Gehrman has fallen in the first cycle must have had Rom die first (the story file can go missing, which put the sky back to the evening) */
+    if (!strcasecmp(name, "oedonchapel") && !(g_story & 8)) { g_story |= 8; story_save(); }
     char nm_[64]; snprintf(nm_, sizeof nm_, "%s", name); int glob_ = 0;      /* sky_all: one sky for every outdoor map (sky_all.txt = the map whose sky it is, default greatbridgeexterior; "off" = every map keeps its own) */
     if (!g_crackdbg) {      /* (the boss arenas get the shared sky too) */
         char an_[48] = "greatbridgeexterior"; FILE *af_ = fopen("ux0:data/bbpsx/sky_all.txt", "r"); if (af_) { char t_[48]; if (fscanf(af_, "%47s", t_) == 1) snprintf(an_, sizeof an_, "%s", t_); fclose(af_); }
@@ -16057,7 +16747,18 @@ static void sky_load(const char *name) {
                 int stg_ = (g_story & 4) ? 2 : (gas_night() ? 1 : 0); if (nob_) stg_ = (g_story & 4) ? 2 : 1;
                 { static float dk_ = -1.0f; if (dk_ < 0.0f) { dk_ = 0.62f; FILE *df_ = fopen("ux0:data/bbpsx/sky_dark.txt", "r"); if (df_) { float t_; if (fscanf(df_, "%f", &t_) == 1 && t_ > 0.05f && t_ <= 1.5f) dk_ = t_; fclose(df_); } }      /* sky_dark: the evening sky (before Gascoigne dies) is darker; sky_dark.txt on the card = its brightness, 1 = as before */
                 if (stg_ != 1) { float sk_ = stg_ ? 1.0f : dk_, mr_ = (stg_ ? 0.78f : 1.45f) * sk_, mg_ = (stg_ ? 0.52f : 0.95f) * sk_, mb_ = (stg_ ? 1.25f : 0.62f) * sk_, ar_ = (stg_ ? 20.0f : 52.0f) * sk_, ag_ = (stg_ ? 6.0f : 22.0f) * sk_, ab_ = (stg_ ? 50.0f : 4.0f) * sk_;      /* blood moon stage: deep indigo and violet clouds (the moon itself is recoloured copper) */
-                    for (size_t k = 0; k < (size_t)wh[0] * wh[1]; k++) { uint8_t *q_ = px + k * 4; float r_ = q_[0] * mr_ + ar_, g_ = q_[1] * mg_ + ag_, b_ = q_[2] * mb_ + ab_; q_[0] = r_ > 255 ? 255 : (uint8_t)r_; q_[1] = g_ > 255 ? 255 : (uint8_t)g_; q_[2] = b_ > 255 ? 255 : (uint8_t)b_; } } } }
+                    if (stg_ == 2) {      /* sky_blood2: the blood moon sky as the game shows it: deep indigo clouds with blue-lavender light on their edges, turning to magenta and purple low down. The picture's brightness (stretched between its darkest and brightest few percent) picks the colour along those gradients, so the clouds keep their shape; already coloured pixels keep half their own colour */
+                        static const float BL_[4][4] = { { 0.0f, 14, 10, 40 }, { 0.45f, 46, 38, 120 }, { 0.8f, 92, 86, 196 }, { 1.0f, 150, 148, 240 } }, MG_[4][4] = { { 0.0f, 24, 8, 32 }, { 0.45f, 80, 34, 98 }, { 0.8f, 145, 80, 160 }, { 1.0f, 205, 150, 210 } };
+                        int hist_[256]; memset(hist_, 0, sizeof hist_); size_t np_ = (size_t)wh[0] * wh[1]; for (size_t k = 0; k < np_; k++) { const uint8_t *q_ = px + k * 4; hist_[(q_[0] + q_[1] + q_[2]) / 3]++; }
+                        int lo_ = 0, hi_ = 255; { size_t c_ = 0; for (int b = 0; b < 256; b++) { c_ += hist_[b]; if (c_ >= np_ * 3 / 100) { lo_ = b; break; } } c_ = 0; for (int b = 255; b >= 0; b--) { c_ += hist_[b]; if (c_ >= np_ * 3 / 100) { hi_ = b; break; } } } if (hi_ <= lo_ + 8) { lo_ = 0; hi_ = 255; }
+                        for (size_t k = 0; k < np_; k++) { uint8_t *q_ = px + k * 4; float t_ = (((q_[0] + q_[1] + q_[2]) / 3.0f) - lo_) / (float)(hi_ - lo_); if (t_ < 0.0f) t_ = 0.0f; if (t_ > 1.0f) t_ = 1.0f; t_ = powf(t_, 1.6f);
+                            float v_ = (float)(k / wh[0]) / (float)(wh[1] > 1 ? wh[1] - 1 : 1), m_ = (v_ - 0.35f) / 0.5f; if (m_ < 0.0f) m_ = 0.0f; if (m_ > 1.0f) m_ = 1.0f; m_ = m_ * m_ * (3.0f - 2.0f * m_) * 0.75f;
+                            float cb_[3], cm_[3]; for (int gi_ = 0; gi_ < 2; gi_++) { const float (*G_)[4] = gi_ ? MG_ : BL_; float *o_ = gi_ ? cm_ : cb_; int s_ = 0; while (s_ < 2 && t_ > G_[s_ + 1][0]) s_++; float kk_ = (t_ - G_[s_][0]) / (G_[s_ + 1][0] - G_[s_][0]); if (kk_ < 0.0f) kk_ = 0.0f; if (kk_ > 1.0f) kk_ = 1.0f; for (int c = 0; c < 3; c++) o_[c] = G_[s_][c + 1] + (G_[s_ + 1][c + 1] - G_[s_][c + 1]) * kk_; }
+                            int mx_ = q_[0] > q_[1] ? (q_[0] > q_[2] ? q_[0] : q_[2]) : (q_[1] > q_[2] ? q_[1] : q_[2]), mn_ = q_[0] < q_[1] ? (q_[0] < q_[2] ? q_[0] : q_[2]) : (q_[1] < q_[2] ? q_[1] : q_[2]);
+                            for (int c = 0; c < 3; c++) { float v2_ = cb_[c] + (cm_[c] - cb_[c]) * m_; if (mx_ - mn_ > 40) v2_ = v2_ * 0.5f + q_[c] * 0.5f; q_[c] = v2_ > 255.0f ? 255 : (v2_ < 0.0f ? 0 : (uint8_t)v2_); } }
+                    } else
+                    for (size_t k = 0; k < (size_t)wh[0] * wh[1]; k++) { uint8_t *q_ = px + k * 4; float r_ = q_[0] * mr_ + ar_, g_ = q_[1] * mg_ + ag_, b_ = q_[2] * mb_ + ab_;
+                        q_[0] = r_ > 255 ? 255 : (uint8_t)r_; q_[1] = g_ > 255 ? 255 : (uint8_t)g_; q_[2] = b_ > 255 ? 255 : (uint8_t)b_; } } } }
             glGenTextures(1, &S->tex); glBindTexture(GL_TEXTURE_2D, S->tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wh[0], wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -16082,7 +16783,13 @@ static int map_load(const char *name) {
     snprintf(i1, sizeof i1, "ux0:data/bbpsx/interact_%s.bin", name); snprintf(i2, sizeof i2, "app0:interact_%s.bin", name);
     if (!file_exists_(l1) && !file_exists_(l2)) return 0;
     maplog("load %s: saving state%s", name, ""); heap_log("before unload"); mstate_save(); save_write(0);
-    maplog("load %s: unloading old map%s", name, ""); if (g_mus_ok) { music_free(); heap_log("music freed"); }      /* the old map's music (tens of MB in the arenas) is let go before the next level is read, or the world bake runs out of memory */
+    maplog("load %s: unloading old map%s", name, "");
+    { static int nk_ = -1; if (nk_ < 0) nk_ = file_exists_("ux0:data/bbpsx/nokeepmusic.txt");
+      int dm_ = (!strcasecmp(cur_map, "huntersdream") || !strcasecmp(cur_map, "huntersworkshop")) && (!strcasecmp(name, "huntersdream") || !strcasecmp(name, "huntersworkshop"));
+      if (g_mus_ok && g_hd_mus && !g_hd_gh && !g_hfire && dm_ && !nk_) {      /* keep_music: walking between the Dream and the Workshop, its music is not let go: the sound runs on its own thread, so it plays straight through the loading screen (nokeepmusic.txt on the card switches this off if a big map then runs out of memory) */
+          if (g_mus[0].d && g_vo[MUS_VOICE].d != g_mus[0].d) { free(g_mus[0].d); memset(&g_mus[0], 0, sizeof g_mus[0]); }      /* (the opening piece has played already) */
+          maplog("load %s: Dream music kept%s", name, ""); heap_log("music kept");
+      } else if (g_mus_ok) { music_free(); heap_log("music freed"); } }      /* the old map's music (tens of MB in the arenas) is let go before the next level is read, or the world bake runs out of memory */
     level_unload();
     heap_log("after unload"); maplog("load %s: reading level file%s", name, ""); if (!(load_level(l1) || load_level(l2))) return -1;
     heap_log("after level read"); maplog("load %s: floor, sky, notes%s", name, ""); floor_load(name); sky_load(name); notes_load(name); brk_load(name);
@@ -16316,11 +17023,11 @@ static void credits_run(void) {
             if (y < top - 60.0f || y > bot + 10.0f) continue;
             char c = ln[i][0]; if (!c) continue;
             const char *t = ln[i] + 2; float sz = c == 'H' ? 4.0f : (c == 'T' ? 2.6f : 2.3f);
-            float w = fa_run(t, 0, 0, 5.0f * sz, 0, 0, 0, 0, 0); float maxw = RES_W - 60.0f; if (w > maxw) sz *= maxw / w;
+            float w = fb_run(t, 0, 0, 5.0f * sz, 0, 0, 0, 0, 0); float maxw = RES_W - 60.0f; if (w > maxw) sz *= maxw / w;
             float a = 1.0f; if (y < top + 40.0f) a = (y - top + 20.0f) / 60.0f; if (y > bot - 50.0f) a = (bot - y) / 50.0f; if (a <= 0.0f) continue; if (a > 1.0f) a = 1.0f;
-            if (c == 'H') hud_text(t, RES_W * 0.5f, y, sz, 0.95f, 0.82f, 0.50f, a);
-            else if (c == 'T') hud_text(t, RES_W * 0.5f, y, sz, 0.72f, 0.66f, 0.56f, a);
-            else hud_text(t, RES_W * 0.5f, y, sz, 0.96f, 0.95f, 0.92f, a);
+            if (c == 'H') hud_text_mc(t, RES_W * 0.5f, y, sz, 0.95f, 0.82f, 0.50f, a);
+            else if (c == 'T') hud_text_mc(t, RES_W * 0.5f, y, sz, 0.72f, 0.66f, 0.56f, a);
+            else hud_text_mc(t, RES_W * 0.5f, y, sz, 0.96f, 0.95f, 0.92f, a);
         }
         hud_text(paused ? "PAUSED   X RESUME   O BACK" : "{D-PAD UP}{D-PAD DOWN} SCROLL   X PAUSE   O BACK", RES_W * 0.5f, RES_H - 24.0f, 1.6f, 0.75f, 0.75f, 0.78f, 0.8f);
         hud_k = hk_;
@@ -16376,7 +17083,7 @@ static int title_run(void) {      // returns 1 for new game plus (g_slot is the 
                 if (a == 7) { level = 0; sel = 0; conf = 0; note[0] = 0; }
                 else if (level == 2) { cs = a; level = 1; sel = 0; conf = 0; note[0] = 0; }
                 else if (!conf) { conf = 1; snprintf(note, sizeof note, "THIS ERASES HUNTER %d  PRESS X AGAIN", a + 1); }
-                else { char fp_[96]; slot_file(fp_, sizeof fp_, "save", "bin", a); remove(fp_); slot_file(fp_, sizeof fp_, "lastpos", "txt", a); remove(fp_); slot_file(fp_, sizeof fp_, "ladders", "txt", a); remove(fp_); slot_file(fp_, sizeof fp_, "story", "txt", a); remove(fp_);
+                else { char fp_[96]; slot_file(fp_, sizeof fp_, "save", "bin", a); remove(fp_); slot_file(fp_, sizeof fp_, "lastpos", "txt", a); remove(fp_); slot_file(fp_, sizeof fp_, "ladders", "txt", a); remove(fp_); slot_file(fp_, sizeof fp_, "story", "txt", a); remove(fp_); slot_file(fp_, sizeof fp_, "storyb", "txt", a); remove(fp_);
                     g_slot = a; { FILE *sf_ = fopen("ux0:data/bbpsx/slot.txt", "w"); if (sf_) { fprintf(sf_, "%d\n", g_slot); fclose(sf_); } } res = 0; break; }
             }
             else if (a == 3) { level = 2; sel = cs; conf = 0; note[0] = 0; }
@@ -16386,7 +17093,7 @@ static int title_run(void) {      // returns 1 for new game plus (g_slot is the 
                 else { g_slot = cs; { FILE *sf_ = fopen("ux0:data/bbpsx/slot.txt", "w"); if (sf_) { fprintf(sf_, "%d\n", g_slot); fclose(sf_); } } res = a == 1; break; }
             } else if (a == 2) {
                 if (!conf) { conf = 1; snprintf(note, sizeof note, "THIS ERASES THE HUNTER  PRESS X AGAIN"); }
-                else { char fp_[96]; slot_file(fp_, sizeof fp_, "save", "bin", cs); remove(fp_); slot_file(fp_, sizeof fp_, "lastpos", "txt", cs); remove(fp_); slot_file(fp_, sizeof fp_, "ladders", "txt", cs); remove(fp_); slot_file(fp_, sizeof fp_, "story", "txt", cs); remove(fp_); level = 2; sel = cs; conf = 0; snprintf(note, sizeof note, "HUNTER %d ERASED", cs + 1); }
+                else { char fp_[96]; slot_file(fp_, sizeof fp_, "save", "bin", cs); remove(fp_); slot_file(fp_, sizeof fp_, "lastpos", "txt", cs); remove(fp_); slot_file(fp_, sizeof fp_, "ladders", "txt", cs); remove(fp_); slot_file(fp_, sizeof fp_, "story", "txt", cs); remove(fp_); slot_file(fp_, sizeof fp_, "storyb", "txt", cs); remove(fp_); level = 2; sel = cs; conf = 0; snprintf(note, sizeof note, "HUNTER %d ERASED", cs + 1); }
             }
         }
         title_draw(items, n, sel, fade, note); vglSwapBuffers(GL_FALSE);
@@ -16465,7 +17172,18 @@ static void ldr_prepare(void) {
             char t[100]; snprintf(t, sizeof t, "loader %s switched off (%s)", ldrs[i].name, cur_map); maplog("%s%s", t, "");
             for (int j = i; j + 1 < nLdrs; j++) ldrs[j] = ldrs[j + 1]; nLdrs--; i--; }
     }
-    ldr_dis_load(); g_own_n = nTex; pan_load(cur_map); ts_load(cur_map);
+    g_cw_door = -1;
+    if (!strcasecmp(cur_map, "oedonchapel") && nLdrs < MAX_LDRS && file_exists_("ux0:data/bbpsx/level_cw_courtyard.bin")) {      /* cw_door: the door at the chapel's far end (opposite the stairs, x -12) becomes the way out to the Cathedral Ward courtyard */
+        int b_ = -1; for (int k = 0; k < nDoors; k++) if (doors_[k].cx < -8.0f && fabsf(doors_[k].cy) < 2.5f && (b_ < 0 || doors_[k].cx < doors_[b_].cx)) b_ = k;
+        if (b_ >= 0) { const Door *D = &doors_[b_]; float ix = -D->cx, iy = -D->cy, il = sqrtf(ix * ix + iy * iy); if (il < 0.01f) { ix = 1.0f; iy = 0.0f; il = 1.0f; } ix /= il; iy /= il;
+            Loader *L = &ldrs[nLdrs++]; memset(L, 0, sizeof *L); snprintf(L->name, sizeof L->name, "BP_LevelLoader_CW"); L->type = 1;
+            L->box[0] = D->cx; L->box[1] = D->cy; L->box[2] = D->zc + 1.95f; L->ent[0] = D->cx + ix * 1.8f; L->ent[1] = D->cy + iy * 1.8f; L->ent[2] = D->zc;
+            L->yaw = atan2f(iy, ix); L->org[0] = L->box[0]; L->org[1] = L->box[1]; L->org[2] = L->box[2]; g_cw_door = b_;
+            { Door *Dw = &doors_[b_]; if (!Dw->open) { for (int k = 0; k < Dw->nl; k++) { DoorLeaf *l = &Dw->lf[k]; l->sgn = (l->ux * Dw->fy - l->uy * Dw->fx) > 0.0f ? 1.0f : -1.0f; } Dw->open = 1; door_set(Dw, 1.0f); door_nocollide(Dw); } Dw->st = 1; }      /* cw_door_open: the way to the courtyard stands open whenever you come into the chapel */
+            char t_[140]; snprintf(t_, sizeof t_, "cw_door: chapel door %d at %.2f %.2f leads to the courtyard", b_, D->cx, D->cy); maplog("%s%s", t_, ""); }
+        else maplog("cw_door: no door at the chapel's far end%s%s", "", "");
+    }
+    ldr_dis_load(); g_own_n = nTex; pan_load(cur_map); ts_load(cur_map); oe_load(cur_map); ep_load(cur_map);
     for (int i = 0; i < nLdrs; i++) {
         ld_door[i] = -1;
         if (ldrs[i].type == 1) {
@@ -16519,7 +17237,7 @@ static int ldr_in_zone(int i, float px, float py, float pz, int ladder_now) {
             float t = (dx * ux + dy * uy), perp = fabsf(dx * -uy + dy * ux);      // t: metres in front of the door (on the arrival side), perp: sideways from its middle
             { int ge_ = !strncasecmp(cur_map, "ge_", 3); float fr_ = ld_door[i] >= 0 ? LD_DOOR_CROSS : (ge_ ? 1.1f : LD_DOOR_FRONT), hw_ = ge_ ? 1.3f : LD_DOOR_HALFW;      // ge_snug: the estate's open doorways (Gilbert's room) need a deliberate step in
             { int rv2_ = 0; const Link *lk_ = link_find(cur_map, L->name, &rv2_); if (lk_ && !strncasecmp(cur_map, "de_", 3) && !strcasecmp(rv2_ ? lk_->fm : lk_->tm, "greatbridgeexterior")) { fr_ = 0.6f; hw_ = 0.8f; } }      // bridge_small: the way out to the Great Bridge from the estate's first floor was easy to walk into by accident
-            if (!strcasecmp(cur_map, "oedonchapel")) { fr_ = 0.6f; hw_ = 4.2f; }      /* oedon_zone: the chapel's way out is the dark panel across the stairs: the zone is the panel's width and only reaches it */
+            if (!strcasecmp(cur_map, "oedonchapel") && strcmp(L->name, "BP_LevelLoader_CW")) { fr_ = 0.6f; hw_ = 4.2f; }      /* oedon_zone: the chapel's way out is the dark panel across the stairs: the zone is the panel's width and only reaches it */
             return t > -0.8f && t < fr_ && perp < hw_; }      // a physical door: you only travel once you step into the doorway itself, not just because it opened while you stood near it
         }
         return 0;
@@ -16620,6 +17338,11 @@ static void dark_overlay(void) {
     glColor4f(0.0f, 0.0f, 0.0f, dk_); glVertexPointer(2, GL_FLOAT, 0, q_); glDrawArrays(GL_TRIANGLES, 0, 6);
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
 }
+static void crt_save(void) { FILE *cf_ = fopen("ux0:data/bbpsx/crt.txt", "w"); if (cf_) { fprintf(cf_, "%d\n", g_crt); fclose(cf_); } }
+static void crt_style_step(int dir) {      /* crt_style: OFF -> BASIC (scanlines + vignette, the old default) -> FULL (adds the phosphor mask, the rounded screen with its glare, and signal noise) */
+    int cur = g_crt == 0 ? 0 : (g_crt == 3 ? 1 : (g_crt == 31 ? 2 : -1)), nx = cur < 0 ? (dir > 0 ? 1 : 2) : (cur + dir + 3) % 3;
+    g_crt = nx == 0 ? 0 : (nx == 1 ? 3 : 31); crt_save(); say(nx == 0 ? "CRT OFF" : (nx == 1 ? "CRT BASIC" : "CRT FULL"));
+}
 static void crt_overlay(void) {      // screen_fx: scanlines (every other row darkened); CRT adds a darkened edge vignette and a faint bright band rolling down the screen
     if (g_crt <= 0) return;
     static float tm_; tm_ += 0.0167f;
@@ -16638,6 +17361,29 @@ static void crt_overlay(void) {      // screen_fx: scanlines (every other row da
             hud_rect(0, 0, W, h, 0, 0, 0, a); hud_rect(0, Hh - h, W, h, 0, 0, 0, a); hud_rect(0, h, w, Hh - 2 * h, 0, 0, 0, a); hud_rect(W - w, h, w, Hh - 2 * h, 0, 0, 0, a); }
         float by = fmodf(tm_ * 70.0f, Hh + 120.0f) - 60.0f;      // the rolling band
         for (int bi_ = 0; bi_ < 10; bi_++) { float bh_ = 110.0f - bi_ * 10.0f; hud_rect(0, by - bh_ * 0.5f, W, bh_, 1, 1, 1, 0.0018f); }      /* a soft, much fainter band: ten thin layers instead of three hard-edged ones */
+    }
+    if (g_crt & 4) {      /* phosphor mask: every third pixel column keeps one colour and dims the other two (multiplied into the picture) */
+        static float mk[3][330 * 12]; int nc = RES_W / 3; if (nc > 330) nc = 330; static int mk_w = -1;
+        if (mk_w != RES_W) { mk_w = RES_W; for (int c = 0; c < 3; c++) for (int i = 0; i < nc; i++) { float x0 = (float)(i * 3 + c), x1 = x0 + 1.0f, y1 = (float)RES_H; float *q = mk[c] + i * 12; q[0] = x0; q[1] = 0; q[2] = x1; q[3] = 0; q[4] = x0; q[5] = y1; q[6] = x1; q[7] = 0; q[8] = x1; q[9] = y1; q[10] = x0; q[11] = y1; } }
+        glBlendFunc(GL_DST_COLOR, GL_ZERO);
+        for (int c = 0; c < 3; c++) { glColor4f(c == 0 ? 1.0f : 0.80f, c == 1 ? 1.0f : 0.80f, c == 2 ? 1.0f : 0.80f, 1.0f); glVertexPointer(2, GL_FLOAT, 0, mk[c]); glDrawArrays(GL_TRIANGLES, 0, nc * 6); }
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    if (g_crt & 8) {      /* screen frame: the picture is a rounded, slightly bulging tube - black in the four corners - with a faint glass glare top left */
+        float W = (float)RES_W, Hh = (float)RES_H, r = Hh * 0.075f; enum { SEG = 10 }; static float cv[4 * SEG * 6]; int n = 0;
+        for (int c = 0; c < 4; c++) { float cx = (c & 1) ? W - r : r, cy = (c & 2) ? Hh - r : r, ox = (c & 1) ? W : 0.0f, oy = (c & 2) ? Hh : 0.0f, sx = (c & 1) ? 1.0f : -1.0f, sy = (c & 2) ? 1.0f : -1.0f;
+            for (int i = 0; i < SEG; i++) { float a0 = 1.5707963f * (float)i / SEG, a1 = 1.5707963f * (float)(i + 1) / SEG; float *q = cv + n * 6;
+                q[0] = ox; q[1] = oy; q[2] = cx + sx * cosf(a0) * r; q[3] = cy + sy * sinf(a0) * r; q[4] = cx + sx * cosf(a1) * r; q[5] = cy + sy * sinf(a1) * r; n++; } }
+        glColor4f(0.0f, 0.0f, 0.0f, 1.0f); glVertexPointer(2, GL_FLOAT, 0, cv); glDrawArrays(GL_TRIANGLES, 0, n * 3);
+        { static float gf[(16 + 2) * 2]; static unsigned char gc[(16 + 2) * 4]; float gx = W * 0.2f, gy = Hh * 0.2f, rx = W * 0.2f, ry = Hh * 0.13f;
+          gf[0] = gx; gf[1] = gy; gc[0] = 255; gc[1] = 255; gc[2] = 255; gc[3] = 22; for (int i = 0; i <= 16; i++) { float a = 6.2831853f * (float)i / 16.0f; gf[(i + 1) * 2] = gx + cosf(a) * rx; gf[(i + 1) * 2 + 1] = gy + sinf(a) * ry; gc[(i + 1) * 4] = 255; gc[(i + 1) * 4 + 1] = 255; gc[(i + 1) * 4 + 2] = 255; gc[(i + 1) * 4 + 3] = 0; }
+          glBlendFunc(GL_SRC_ALPHA, GL_ONE); glEnableClientState(GL_COLOR_ARRAY); glColorPointer(4, GL_UNSIGNED_BYTE, 0, gc); glVertexPointer(2, GL_FLOAT, 0, gf); glDrawArrays(GL_TRIANGLE_FAN, 0, 18); glDisableClientState(GL_COLOR_ARRAY); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+    }
+    if (g_crt & 16) {      /* signal noise: a faint brightness flicker, now and then a thin bright tear line and a slow dark band */
+        float W = (float)RES_W, Hh = (float)RES_H; static unsigned ns_ = 12345u; ns_ = ns_ * 1664525u + 1013904223u; float f_ = (float)((ns_ >> 16) & 255) / 255.0f;
+        hud_rect(0, 0, W, Hh, f_ > 0.5f ? 1.0f : 0.0f, f_ > 0.5f ? 1.0f : 0.0f, f_ > 0.5f ? 1.0f : 0.0f, 0.012f * (f_ > 0.5f ? f_ - 0.5f : 0.5f - f_) * 2.0f);
+        ns_ = ns_ * 1664525u + 1013904223u; if (((ns_ >> 16) & 15) == 0) { ns_ = ns_ * 1664525u + 1013904223u; float ty = (float)((ns_ >> 16) % (unsigned)RES_H); hud_rect(0, ty, W, 2.0f, 1, 1, 1, 0.05f); }
+        float by2 = fmodf(tm_ * 23.0f, Hh + 160.0f) - 80.0f; for (int bi_ = 0; bi_ < 6; bi_++) { float bh_ = 150.0f - bi_ * 22.0f; hud_rect(0, by2 - bh_ * 0.5f, W, bh_, 0, 0, 0, 0.012f); }
     }
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
     glColor4f(1, 1, 1, 1); glDisable(GL_BLEND); glEnable(GL_TEXTURE_2D); glEnableClientState(GL_TEXTURE_COORD_ARRAY); glEnable(GL_DEPTH_TEST); glEnable(GL_FOG); glEnable(GL_ALPHA_TEST);      // give the 3D pass back its state (same as the other overlays): without this the next frame drew with depth test / texturing / fog off
@@ -16661,16 +17407,213 @@ static void lowres_step(int dir) {      /* the System menu row: step the 3D reso
     g_r3i = i; g_r3w = LOWRES_W[i]; g_r3h = LOWRES_H[i]; lowres_make();
     if (!g_r3_auto) { g_r3_user = i; FILE *rf_ = fopen("ux0:data/bbpsx/res3d.txt", "w"); if (rf_) { fprintf(rf_, "%d\n", i); fclose(rf_); } }
 }
-static void autores_tick(float dt, int paused, const char *map) {      /* auto_res: where the graphics chip is the limit (swap waits long and the game runs near 30 fps), the 3D image drops one step for the rest of the visit; the next map starts at your own choice again. Never below 400x226. autores_off.txt turns it off. */
-    static int off_ = -1; static char lm_[40]; static float t_, sum_; static int n_;
-    if (off_ < 0) off_ = file_exists_("ux0:data/bbpsx/autores_off.txt") ? 1 : 0;
-    if (off_ || !g_lowfb) return;
-    if (strcmp(lm_, map)) { snprintf(lm_, sizeof lm_, "%s", map); t_ = sum_ = 0.0f; n_ = 0; if (g_r3_auto && g_r3i != g_r3_user) { g_r3_auto = 1; lowres_step(g_r3_user - g_r3i); } g_r3_auto = 0; return; }
+static int g_ares_on = 1;      /* auto_res on / off (System menu; autores_off.txt on the card = off) */
+static void ares_toggle(void) { g_ares_on = !g_ares_on; if (g_ares_on) remove("ux0:data/bbpsx/autores_off.txt"); else { FILE *f_ = fopen("ux0:data/bbpsx/autores_off.txt", "w"); if (f_) { fprintf(f_, "off\n"); fclose(f_); } } }
+static void autores_tick(float dt, int paused, const char *map) {      /* auto_res: where the graphics chip is the limit the 3D image drops a step, but NEVER below the default 480x272 (or below your own pick if that is lower), and it climbs back by itself after 40 s of smooth running; if it has to drop again after a climb it stays down for that visit. A map change starts at your own choice again. With the 30 / 24 fps caps the frame time is held up by the cap, so only a frame time well over the cap counts as slow, and it does not climb on its own. Off: System menu row or autores_off.txt. */
+    static char lm_[40]; static float t_, sum_, up_t_; static int n_, tried_, locked_;
+    if (!g_lowfb) return;
+    if (!g_ares_on || strcmp(lm_, map)) { snprintf(lm_, sizeof lm_, "%s", map); t_ = sum_ = up_t_ = 0.0f; n_ = 0; tried_ = locked_ = 0; if (g_r3i != g_r3_user) { g_r3_auto = 1; lowres_step(g_r3_user - g_r3i); } g_r3_auto = 0; return; }
     if (paused || dt > 0.1f) { t_ = sum_ = 0.0f; n_ = 0; return; }
     t_ += dt; sum_ += dt; n_++;
+    int dropped_ = g_r3i < g_r3_user; if (dropped_) up_t_ += dt; else up_t_ = 0.0f;
     if (t_ < 6.0f) return;
     float avg_ = sum_ / (float)n_; t_ = sum_ = 0.0f; n_ = 0;
-    if (avg_ > 0.027f && g_r3i > 1 && g_r3i >= g_r3_user) { g_r3_auto = 1; lowres_step(-1); { char t_[96]; snprintf(t_, sizeof t_, "auto_res: %.0f fps, image now %d wide", 1.0f / avg_, LOWRES_W[g_r3i]); maplog("%s%s", t_, ""); } }
+    float per_ = g_fps_cap == 30 ? 1.0f / 30.0f : (g_fps_cap == 45 ? 1.0f / 45.0f : (g_fps_cap == 24 ? 1.0f / 24.0f : 0.0f)), slow_ = per_ > 0.0f ? per_ * 1.35f : 0.027f, fast_ = 0.019f;
+    int floor_ = g_r3_user < 2 ? g_r3_user : 2;
+    if (avg_ > slow_ && g_r3i > floor_) { if (tried_) locked_ = 1; g_r3_auto = 1; lowres_step(-1); { char t_[96]; snprintf(t_, sizeof t_, "auto_res: %.0f fps, image now %d wide", 1.0f / avg_, LOWRES_W[g_r3i]); maplog("%s%s", t_, ""); } }
+    else if (dropped_ && !locked_ && per_ <= 0.0f && up_t_ >= 40.0f && avg_ < fast_) { tried_ = 1; up_t_ = 0.0f; g_r3_auto = 1; lowres_step(1); g_r3_auto = g_r3i != g_r3_user; { char t_[96]; snprintf(t_, sizeof t_, "auto_res: smooth again, image back to %d wide", LOWRES_W[g_r3i]); maplog("%s%s", t_, ""); } }
+}
+static const char *ob_vv_src =
+    "uniform float4x4 wvp;\n"
+    "uniform float4x4 wvpP;\n"
+    "uniform float2 snapHalf;\n"
+    "uniform float2 uvOffset;\n"
+    "uniform float useP;\n"
+    "void main(\n"
+    "    float3 aPos,\n"
+    "    float2 aUV,\n"
+    "    float3 aPrev,\n"
+    "    float4 out vPosition : POSITION,\n"
+    "    float2 out vUV : TEXCOORD0,\n"
+    "    float2 out vVel : TEXCOORD1\n"
+    ") {\n"
+    "    float4 p = mul(float4(aPos, 1.0f), wvp);\n"
+    "    float4 q = mul(float4(aPrev, 1.0f), wvpP);\n"
+    "    float2 a = p.xy / max(p.w, 0.05f);\n"
+    "    float2 b = q.xy / max(q.w, 0.05f);\n"
+    "    vVel = a - b;\n"
+    "    if (useP > 0.5f) {\n"
+    "        p = q;\n"
+    "    } else if (snapHalf.x > 0.0f && p.w > 0.05f) {\n"
+    "        float2 ndc = p.xy / p.w;\n"
+    "        ndc = floor(ndc * snapHalf + 0.5f) / snapHalf;\n"
+    "        p.xy = ndc * p.w;\n"
+    "    }\n"
+    "    p.z = p.z - p.w * 0.0002f;\n"
+    "    vPosition = p;\n"
+    "    vUV = aUV + uvOffset;\n"
+    "}\n";
+static const char *ob_vf_src =
+    "uniform sampler2D tex;\n"
+    "uniform float alphaCut;\n"
+    "float4 main(\n"
+    "    float2 vUV : TEXCOORD0,\n"
+    "    float2 vVel : TEXCOORD1\n"
+    ") {\n"
+    "    float4 c = tex2D(tex, vUV);\n"
+    "    if (c.a <= alphaCut) discard;\n"
+    "    float2 v = vVel;\n"
+    "    if (v.y < 0.0f) v = -v;\n"
+    "    float m = length(v);\n"
+    "    float lv = floor(sqrt(saturate(m * 4.0f)) * 15.0f + 0.5f);\n"
+    "    float code = 0.0f;\n"
+    "    if (lv >= 1.0f) {\n"
+    "        float ang = atan2(v.y, v.x);\n"
+    "        float idx = min(floor(ang * 4.7746483f), 14.0f);\n"
+    "        code = idx * 16.0f + lv;\n"
+    "    }\n"
+    "    return float4(0.0f, 0.0f, 0.0f, code / 255.0f);\n"
+    "}\n";
+static const char *ob_bv_src =
+    "void main(\n"
+    "    float2 aPos,\n"
+    "    float2 aUV,\n"
+    "    float4 out vPosition : POSITION,\n"
+    "    float2 out vUV : TEXCOORD0\n"
+    ") {\n"
+    "    vPosition = float4(aPos, 0.0f, 1.0f);\n"
+    "    vUV = aUV;\n"
+    "}\n";
+static const char *ob_bf_src =
+    "uniform sampler2D tex;\n"
+    "uniform float strength;\n"
+    "uniform float yd;\n"
+    "float4 main(float2 vUV : TEXCOORD0) {\n"
+    "    float4 base = tex2D(tex, vUV);\n"
+    "    float code = floor(base.a * 255.0f + 0.5f);\n"
+    "    if (strength < 0.0f) return float4(base.a, base.a, base.a, 1.0f);\n"
+    "    if (code < 1.0f || code >= 240.0f) return float4(base.rgb, 1.0f);\n"
+    "    float idx = floor(code / 16.0f);\n"
+    "    float lv = code - idx * 16.0f;\n"
+    "    float ang = (idx + 0.5f) * 0.20943951f;\n"
+    "    float m = 0.25f * (lv / 15.0f) * (lv / 15.0f);\n"
+    "    float2 d = float2(cos(ang), sin(ang) * yd) * (m * 0.5f * strength);\n"
+    "    float3 s = base.rgb;\n"
+    "    s = s + tex2D(tex, vUV - d * 0.5f).rgb;\n"
+    "    s = s + tex2D(tex, vUV - d * 0.357f).rgb;\n"
+    "    s = s + tex2D(tex, vUV - d * 0.214f).rgb;\n"
+    "    s = s + tex2D(tex, vUV - d * 0.071f).rgb;\n"
+    "    s = s + tex2D(tex, vUV + d * 0.071f).rgb;\n"
+    "    s = s + tex2D(tex, vUV + d * 0.214f).rgb;\n"
+    "    s = s + tex2D(tex, vUV + d * 0.357f).rgb;\n"
+    "    s = s + tex2D(tex, vUV + d * 0.5f).rgb;\n"
+    "    return float4(s * 0.11111111f, 1.0f);\n"
+    "}\n";
+static PS1Shader g_ovs; static GLuint g_obb_prog; static GLint g_obb_tex = -1, g_obb_str = -1, g_obb_yd = -1, g_ovs_useP = -1;
+static unsigned g_ob_fbo, g_ob_tex, g_ob_out; static int g_ob_w, g_ob_h, g_ob_init;
+typedef struct { Char *c; float *prev; uint32_t nv; unsigned stamp; float x, y, z, f; } ObSlot;
+static ObSlot g_obs[24]; static unsigned g_ob_frame;
+static const float OB_STR[4] = { 0.0f, 0.6f, 1.0f, 1.8f };
+static const char *OB_NAMES[4] = { "OFF", "LIGHT", "MEDIUM", "HEAVY" };
+static GLuint ob_compile(const char *vsrc, const char *fsrc, const char *a0, const char *a1, const char *a2) {
+    GLuint vs = glCreateShader(GL_CG_VERTEX_SHADER_EXT), fs = glCreateShader(GL_CG_FRAGMENT_SHADER_EXT);
+    GLint vl = (GLint)strlen(vsrc), fl = (GLint)strlen(fsrc), okv = 0, okf = 0, lk = 0;
+    glShaderSource(vs, 1, &vsrc, &vl); glCompileShader(vs); glShaderSource(fs, 1, &fsrc, &fl); glCompileShader(fs);
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &okv); glGetShaderiv(fs, GL_COMPILE_STATUS, &okf);
+    if (!okv || !okf) return 0;
+    GLuint pr = glCreateProgram(); glAttachShader(pr, vs); glAttachShader(pr, fs);
+    if (a0) { glBindAttribLocation(pr, 0, a0); }
+    if (a1) { glBindAttribLocation(pr, 1, a1); }
+    if (a2) { glBindAttribLocation(pr, 2, a2); }
+    glLinkProgram(pr); glGetProgramiv(pr, GL_LINK_STATUS, &lk);
+    return lk ? pr : 0;
+}
+static int ob_init(void) {      /* object_blur: both programs are compiled once; if the compiler refuses either, the row says so and nothing else changes */
+    if (g_ob_init) return !g_ob_bad;
+    g_ob_init = 1; memset(&g_ovs, 0, sizeof g_ovs);
+    GLuint a = ob_compile(ob_vv_src, ob_vf_src, "aPos", "aUV", "aPrev"), b = a ? ob_compile(ob_bv_src, ob_bf_src, "aPos", "aUV", NULL) : 0;
+    if (!a || !b) { g_ob_bad = 1; maplog("object blur: shaders failed to compile (%s)%s", a ? "blur" : "velocity", ""); return 0; }
+    g_ovs.prog = a; g_ovs.wvp = glGetUniformLocation(a, "wvp"); g_vel_wvpP = glGetUniformLocation(a, "wvpP"); g_ovs.snapHalf = glGetUniformLocation(a, "snapHalf"); g_ovs.uvOffset = glGetUniformLocation(a, "uvOffset");
+    g_ovs_useP = glGetUniformLocation(a, "useP"); g_ovs.alphaCut = glGetUniformLocation(a, "alphaCut"); g_ovs.tex = glGetUniformLocation(a, "tex"); g_ovs.affineAmt = -1; g_ovs.fogColor = -1; g_ovs.fogRange = -1;
+    g_obb_prog = b; g_obb_tex = glGetUniformLocation(b, "tex"); g_obb_str = glGetUniformLocation(b, "strength"); g_obb_yd = glGetUniformLocation(b, "yd");
+    if (g_ovs.wvp < 0 || g_vel_wvpP < 0 || g_ovs_useP < 0 || g_ovs.tex < 0 || g_ovs.alphaCut < 0 || g_obb_tex < 0 || g_obb_str < 0 || g_obb_yd < 0) { g_ob_bad = 1; maplog("object blur: a shader input is missing, switched off%s%s", "", ""); return 0; }
+    maplog("object blur: shaders ready%s%s", "", ""); return 1;
+}
+static void ob_free(void) { if (g_ob_w) { glBindFramebuffer(GL_FRAMEBUFFER, 0); glDeleteFramebuffers(1, &g_ob_fbo); glDeleteTextures(1, &g_ob_tex); } g_ob_w = g_ob_h = 0; g_ob_out = 0; }
+static int ob_make(void) {
+    glGenTextures(1, &g_ob_tex); glGenFramebuffers(1, &g_ob_fbo);
+    glBindTexture(GL_TEXTURE_2D, g_ob_tex); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_r3w, g_r3h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_ob_fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_ob_tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { g_ob_w = 1; ob_free(); g_ob_bad = 1; maplog("object blur: framebuffer incomplete, switched off%s%s", "", ""); return 0; }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); g_ob_w = g_r3w; g_ob_h = g_r3h; return 1;
+}
+static void ob_step(int d) { g_ob_lvl = (g_ob_lvl + d + 4) % 4; FILE *f_ = fopen("ux0:data/bbpsx/oblur.txt", "w"); if (f_) { fprintf(f_, "%d\n", g_ob_lvl); fclose(f_); } }
+static ObSlot *ob_slot(Char *c) {
+    int w_ = 0; for (int i = 0; i < 24; i++) { if (g_obs[i].c == c) return &g_obs[i]; if (g_obs[i].stamp < g_obs[w_].stamp) w_ = i; }
+    ObSlot *s = &g_obs[w_]; free(s->prev); memset(s, 0, sizeof *s); s->c = c; return s;
+}
+static void ob_apply(int snap_on, float alpha_cut) {      /* object_blur: called once the 3D scene is drawn, before motion_blur and the present; see the note above ObRec */
+    static char lm_[40]; if (strcmp(lm_, cur_map)) { snprintf(lm_, sizeof lm_, "%s", cur_map); for (int i = 0; i < 24; i++) g_obs[i].stamp = 0; }
+    int n_ = g_ob_n; g_ob_n = 0; g_ob_rec = 0; g_ob_out = 0;
+    if (g_ob_lvl <= 0 || !g_lowfb || g_ob_bad || n_ <= 0) return;
+    if (!ob_init()) return;
+    g_ob_frame++;
+    float ppos_[16][4]; int use_[16], any_ = 0;
+    for (int i = 0; i < n_; i++) {
+        ObRec *r = &g_obr[i]; ObSlot *s = ob_slot(r->c);
+        float dx = r->x - s->x, dy = r->y - s->y, dz = r->z - s->z;
+        use_[i] = s->prev && s->nv == r->c->nV && s->stamp + 1 == g_ob_frame && (dx * dx + dy * dy + dz * dz) < 9.0f;
+        ppos_[i][0] = s->x; ppos_[i][1] = s->y; ppos_[i][2] = s->z; ppos_[i][3] = s->f; any_ |= use_[i];
+    }
+    { static int lg_ = 0; if (lg_ < 8 && n_ > 0) { lg_++; char t_[96]; snprintf(t_, sizeof t_, "object blur: %d characters noted, %d with a last-frame pose", n_, any_ ? 1 : 0); maplog("%s%s", t_, ""); } }
+    float W_ = (float)g_r3w, H_ = (float)g_r3h;
+    if (any_) {
+        Char *sv_ = CUR;
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_BLEND); glDisable(GL_TEXTURE_2D);
+        glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); glOrthof(0, W_, 0, H_, -1, 1);
+        glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+        glBindBuffer(GL_ARRAY_BUFFER, 0); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); glEnableClientState(GL_VERTEX_ARRAY); glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        float v[8] = { 0, 0, W_, 0, 0, H_, W_, H_ }, uv[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+        glVertexPointer(2, GL_FLOAT, 0, v); glTexCoordPointer(2, GL_FLOAT, 0, uv);
+        glColor4f(0, 0, 0, 0); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
+        glColor4f(1, 1, 1, 1);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_FALSE);
+        glUseProgram(g_ovs.prog); glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
+        glUniform1i(g_ovs.tex, 0); glUniform1f(g_ovs.alphaCut, alpha_cut);
+        if (g_ovs.snapHalf >= 0) glUniform2f(g_ovs.snapHalf, snap_on ? SNAP_W * 0.5f : 0.0f, snap_on ? SNAP_H * 0.5f : 0.0f);
+        for (int i = 0; i < n_; i++) if (use_[i]) {
+            ObRec *r = &g_obr[i]; ObSlot *s = ob_slot(r->c); CUR = r->c; g_vel_on = 1; g_vel_prev = s->prev;
+            g_vel_pp[0] = ppos_[i][0]; g_vel_pp[1] = ppos_[i][1]; g_vel_pp[2] = ppos_[i][2]; g_vel_pp[3] = ppos_[i][3];
+            for (int ps_ = 0; ps_ < 2; ps_++) { glUniform1f(g_ovs_useP, ps_ ? 1.0f : 0.0f); draw_hunter_ps1(&g_ovs, r->pv, r->x, r->y, r->z, r->f); }
+            g_vel_on = 0;
+        }
+        CUR = sv_;
+        glDisableVertexAttribArray(0); glDisableVertexAttribArray(1); glDisableVertexAttribArray(2); glUseProgram(0);
+        glDepthMask(GL_TRUE); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_DEPTH_TEST); glEnable(GL_FOG); glEnable(GL_ALPHA_TEST);
+    }
+    for (int i = 0; i < n_; i++) {      /* what each one looked like this frame is what the next frame compares with */
+        ObRec *r = &g_obr[i]; ObSlot *s = ob_slot(r->c); size_t n = (size_t)r->c->nV * 5;
+        if (s->nv != r->c->nV || !s->prev) { free(s->prev); s->prev = (float *)malloc(n * sizeof(float)); s->nv = s->prev ? r->c->nV : 0; }
+        if (s->prev) memcpy(s->prev, r->c->skinned, n * sizeof(float));
+        s->stamp = g_ob_frame; s->x = r->x; s->y = r->y; s->z = r->z; s->f = r->f;
+    }
+    if (!any_) return;
+    if (g_ob_w != g_r3w || g_ob_h != g_r3h) { ob_free(); if (!ob_make()) return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_ob_fbo); glViewport(0, 0, g_r3w, g_r3h);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_BLEND);
+    glUseProgram(g_obb_prog); glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_tex); glUniform1i(g_obb_tex, 0); static int dbg_ = -1; if (dbg_ < 0) dbg_ = file_exists_("ux0:data/bbpsx/oblur_debug.txt"); glUniform1f(g_obb_str, dbg_ ? -1.0f : OB_STR[g_ob_lvl]); glUniform1f(g_obb_yd, g_fb_flip ? -1.0f : 1.0f);
+    static const float qv_[8] = { -1, -1, 1, -1, -1, 1, 1, 1 }, quv_[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+    glBindBuffer(GL_ARRAY_BUFFER, 0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, qv_); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, quv_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0); glDisableVertexAttribArray(1); glUseProgram(0);
+    glEnable(GL_DEPTH_TEST); glEnable(GL_FOG); glEnable(GL_ALPHA_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo); glViewport(0, 0, g_r3w, g_r3h);
+    g_ob_out = g_ob_tex;
 }
 static int g_mb_lvl = 0, g_mb_bad = 0;      /* motion_blur: 0 off, 1..5 stronger (System menu, mblur.txt) */
 static unsigned g_mb_fbo[2], g_mb_tex[2], g_mb_out; static int g_mb_w, g_mb_h, g_mb_cur, g_mb_valid;
@@ -16702,7 +17645,7 @@ static void mb_apply(int reset) {      /* motion_blur: called once the 3D scene 
     glBindBuffer(GL_ARRAY_BUFFER, 0); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); glEnableClientState(GL_VERTEX_ARRAY); glEnableClientState(GL_TEXTURE_COORD_ARRAY);
     float v[8] = { 0, 0, W_, 0, 0, H_, W_, H_ }, uv[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
     glVertexPointer(2, GL_FLOAT, 0, v); glTexCoordPointer(2, GL_FLOAT, 0, uv);
-    glBindTexture(GL_TEXTURE_2D, g_fbo_tex); glColor4f(1, 1, 1, 1); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, g_ob_out ? g_ob_out : g_fbo_tex); glColor4f(1, 1, 1, 1); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (g_mb_valid) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glBindTexture(GL_TEXTURE_2D, g_mb_tex[g_mb_cur]); glColor4f(1, 1, 1, B_[g_mb_lvl]); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); glDisable(GL_BLEND); }
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
     glColor4f(1, 1, 1, 1); glEnable(GL_DEPTH_TEST); glEnable(GL_FOG); glEnable(GL_ALPHA_TEST);
@@ -16715,22 +17658,22 @@ static void lowres_present(void) {      /* lowres_3d: the off-screen 3D image go
     glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); glOrthof(0, RES_W, RES_H, 0, -1, 1);
     glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
     glBindBuffer(GL_ARRAY_BUFFER, 0); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); glEnableClientState(GL_VERTEX_ARRAY); glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glBindTexture(GL_TEXTURE_2D, g_mb_out ? g_mb_out : g_fbo_tex); glColor4f(1, 1, 1, 1);
+    glBindTexture(GL_TEXTURE_2D, g_mb_out ? g_mb_out : (g_ob_out ? g_ob_out : g_fbo_tex)); glColor4f(1, 1, 1, 1);
     float v0 = g_fb_flip ? 0.0f : 1.0f, v1 = 1.0f - v0;
     float v[8] = { 0, 0, (float)RES_W, 0, 0, (float)RES_H, (float)RES_W, (float)RES_H }, uv[8] = { 0, v0, 1, v0, 0, v1, 1, v1 };
     glVertexPointer(2, GL_FLOAT, 0, v); glTexCoordPointer(2, GL_FLOAT, 0, uv); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW);
     glColor4f(1, 1, 1, 1); glEnable(GL_DEPTH_TEST); glEnable(GL_FOG); glEnable(GL_ALPHA_TEST);
-    g_mb_out = 0;
+    g_mb_out = 0; g_ob_out = 0;
 }
 
 static int g_rst_conf;      // gfx_reset: the Reset row has been pressed once
 static void gfx_reset(void) {      // gfx_reset: every graphics setting back to the built-in default, and the saved files for them removed
-    static const char *F_[] = { "crt.txt", "light.txt", "light_off.txt", "light_amb.txt", "dark.txt", "fog_k.txt", "res3d.txt", "fps.txt", "volume.txt", "mblur.txt", NULL };
+    static const char *F_[] = { "crt.txt", "light.txt", "light_off.txt", "light_amb.txt", "dark.txt", "fog_k.txt", "res3d.txt", "fps.txt", "volume.txt", "mblur.txt", "oblur.txt", "autores_off.txt", NULL };
     for (int i = 0; F_[i]; i++) { char p_[96]; snprintf(p_, sizeof p_, "ux0:data/bbpsx/%s", F_[i]); remove(p_); }
     { SceUID d_ = sceIoDopen("ux0:data/bbpsx"); if (d_ >= 0) { SceIoDirent e_; memset(&e_, 0, sizeof e_); while (sceIoDread(d_, &e_) > 0) { const char *n_ = e_.d_name; size_t l_ = strlen(n_); if (!strncasecmp(n_, "fog_", 4) && l_ > 8 && !strcasecmp(n_ + l_ - 4, ".txt")) { char p_[160]; snprintf(p_, sizeof p_, "ux0:data/bbpsx/%s", n_); remove(p_); } memset(&e_, 0, sizeof e_); } sceIoDclose(d_); } }      // the per-map fog distances
-    g_crt = 3; g_lit_user = 1; g_lit_amb = 0.7f; g_dark = 0.45f; g_fps_cap = 60; g_mb_lvl = 0; vol_set(0, 30); vol_set(1, 20); vol_set(2, 30); g_fog_k = 1.0f; g_fog_on = 1; g_fog_def = 60.0f; g_fog_user = 60.0f; g_fog_map = 60.0f; g_fog_end = 60.0f; glFogf(GL_FOG_END, FOGV_END);
-    if (g_lowfb && g_r3i != 2) { lowres_step(2 - g_r3i); remove("ux0:data/bbpsx/res3d.txt"); }
+    g_crt = 3; g_lit_user = 1; g_lit_amb = 0.7f; g_dark = 0.45f; g_fps_cap = 60; g_mb_lvl = 0; g_ob_lvl = 0; g_ares_on = 1; vol_set(0, 30); vol_set(1, 20); vol_set(2, 30); g_fog_k = 1.0f; g_fog_on = 1; g_fog_def = 60.0f; g_fog_user = 60.0f; g_fog_map = 60.0f; g_fog_end = 60.0f; glFogf(GL_FOG_END, FOGV_END);
+    if (g_lowfb && g_r3i != 2) { g_r3_auto = 0; lowres_step(2 - g_r3i); remove("ux0:data/bbpsx/res3d.txt"); }
 }
 
 
@@ -16999,13 +17942,15 @@ int main(void) {
     load_config();
     vglInitExtended(0x800000, RES_W, RES_H, 0x1000000, SCE_GXM_MULTISAMPLE_NONE);
     g_crackdbg = file_exists_("ux0:data/bbpsx/crackdbg.txt");
-    { FILE *cf2_ = fopen("ux0:data/bbpsx/crt.txt", "r"); if (cf2_) { int v_; if (fscanf(cf2_, "%d", &v_) == 1 && v_ >= 0 && v_ <= 3) g_crt = v_; fclose(cf2_); } }
+    { FILE *cf2_ = fopen("ux0:data/bbpsx/crt.txt", "r"); if (cf2_) { int v_; if (fscanf(cf2_, "%d", &v_) == 1 && v_ >= 0 && v_ <= 31) g_crt = v_; fclose(cf2_); } }
     { FILE *rf_ = fopen("ux0:data/bbpsx/rain.txt", "r"); if (rf_) { float v_; if (fscanf(rf_, "%f", &v_) == 1 && fabsf(v_) <= 20.0f) g_rain_v = v_; fclose(rf_); } }      // rain_fall
     g_lefty = 1;      // left_hand: always on now (it matches the attack buttons); no menu row, no lefty.txt
     { FILE *sg_ = fopen("ux0:data/bbpsx/snapgrid.txt", "r"); if (sg_) { float w_ = 0, h_ = 0; if (fscanf(sg_, "%f %f", &w_, &h_) == 2 && w_ >= 160 && w_ <= 960 && h_ >= 90 && h_ <= 544) { g_snap_w = w_; g_snap_h = h_; } fclose(sg_); } }
     splash_begin();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
-    scePowerSetArmClockFrequency(444); scePowerSetBusClockFrequency(222); scePowerSetGpuClockFrequency(222); scePowerSetGpuXbarClockFrequency(166);      // full clocks (the Vita defaults to 333 MHz)
+    if (file_exists_("ux0:data/bbpsx/dock_safe.txt")) { scePowerSetArmClockFrequency(333); scePowerSetBusClockFrequency(166); scePowerSetGpuClockFrequency(111); scePowerSetGpuXbarClockFrequency(111); maplog("dock_safe: normal clocks (333 / 166 / 111 / 111), for a dock or a weak power supply%s%s", "", ""); }      /* dock_safe: the stock Vita clocks draw much less power: a VitaDock fed from a Raspberry Pi can brown out at full clocks and the console switches off */
+    else { scePowerSetArmClockFrequency(444); scePowerSetBusClockFrequency(222); scePowerSetGpuClockFrequency(222); scePowerSetGpuXbarClockFrequency(166); }      // full clocks (the Vita defaults to 333 MHz)
+    { char ck_[120]; snprintf(ck_, sizeof ck_, "clocks now: cpu %d bus %d gpu %d xbar %d MHz", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency()); maplog("%s%s", ck_, ""); }      /* clock_log: what the Vita really runs at after the game asked (an overclock plugin may override it) */
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);    // front screen: tap = lock on / off, flick left / right = switch target
 
     links_load();
@@ -17052,6 +17997,8 @@ int main(void) {
                 en_have[t] = load_hunter(p1) || load_hunter(p2);
                 if (en_have[t] && t == 23) msg_hat_tune();
                 if (en_have[t] && t == 19 && !fopen_exists("ux0:data/bbpsx/eileen_noblades.txt")) { g_wadd_only = 1; int nb_ = hunter_add_weapons("ux0:data/bbpsx/weapons.bin"); if (!nb_) nb_ = hunter_add_weapons("app0:weapons.bin"); g_wadd_only = 0; { char t_[80]; snprintf(t_, sizeof t_, "eileen: %d Blades of Mercy meshes added (skin bones %d)", nb_, (int)ENEMY.nAt); maplog("%s%s", t_, ""); } }      // eil_bom
+                if (en_have[t] && t == 20 && !fopen_exists("ux0:data/bbpsx/henryk_nobuss.txt")) { g_wadd_only = 2; int nb_ = hunter_add_weapons("ux0:data/bbpsx/weapons.bin"); if (!nb_) nb_ = hunter_add_weapons("app0:weapons.bin"); g_wadd_only = 0; { char t_[100]; snprintf(t_, sizeof t_, "henryk: %d blunderbuss meshes added (skin bones %d)", nb_, (int)ENEMY.nAt); maplog("%s%s", t_, ""); } }      /* npc_buss: the Hunter's blunderbuss in his left hand (henryk_nobuss.txt: none) */
+                if (en_have[t] && t == 8 && !fopen_exists("ux0:data/bbpsx/no_sabertorch.txt")) g_yh8_torch = yh_add_part(1);      /* sabre_torch: the yh_board.bin sabre men hold a burning torch up in their empty left hand */
                 if (en_have[t]) enemy_init_anims(t == 18 ? 7 : t);      // 18: the brick troll is a troll (troll_brick)
                 if (en_have[t] && t >= 12 && ECUR->a_idle < 0 && ECUR->a_run < 0 && ECUR->a_walk < 0) { en_have[t] = 0; { char t_[100]; snprintf(t_, sizeof t_, "creature %d has no idle / walk / run animation: not spawned", t); maplog("%s%s", t_, ""); } }      // chimera_guard
                 maplog("creature: %s %s", nf[k], en_have[t] ? "ok" : "missing");
@@ -17066,7 +18013,7 @@ int main(void) {
             CUR = &GILC; { int gl_ = load_hunter("ux0:data/bbpsx/gilb.bin") || load_hunter("app0:gilb.bin"); if (gl_) gb_init(); maplog("boss: gilb.bin %s%s", gl_ ? "ok" : "missing", ""); }      // gilbert_boss
             g_ml_now = file_exists_("ux0:data/bbpsx/moonlight_now.txt");
             if (file_exists_("ux0:data/bbpsx/burial.txt")) { g_burial_test = 1; g_burial_now = file_exists_("ux0:data/bbpsx/burial_now.txt"); maplog("burial.txt: the Burial Blade is sold after Gehrman falls (weapon 14)%s%s", "", ""); }      /* burial_weapon: weapons.bin built with --burial carries it as its own weapon */
-    CUR = &GEHC; { int gh_ = load_hunter("ux0:data/bbpsx/gehr.bin") || load_hunter("app0:gehr.bin"); if (gh_) gh_init(); maplog("boss: gehr.bin %s%s", gh_ ? "ok" : "missing", ""); }      // gehrman_boss
+    CUR = &GEHC; { int gh_ = load_hunter("ux0:data/bbpsx/gehr.bin") || load_hunter("app0:gehr.bin"); if (gh_) { gh_init(); gh_cane_hide(); } maplog("boss: gehr.bin %s%s", gh_ ? "ok" : "missing", ""); }      // gehrman_boss
             CUR = &CBC; { g_amyg_on = 0; int cl = load_hunter("ux0:data/bbpsx/clericbeast.bin") || load_hunter("app0:clericbeast.bin"); /* lazy_boss: the Amygdala and the Moon Presence are loaded only in their own arenas (rom_assets) */ maplog("boss: moonp1.bin %s%s", g_moon_have ? "ok (moon arena)" : "missing", ""); CUR = &CBC; if (cl) cb_init(); maplog("boss: amyg.bin %s%s", g_amg_have ? "ok (Rom arena)" : "missing", "");      /* rom_arena: both models load; the arena picks one */ maplog("boss: clericbeast.bin %s%s", cl ? "ok" : "missing", ""); }
         }
         setup_enemies();
@@ -17108,15 +18055,17 @@ int main(void) {
     int lit_ok = ps1o_ok && g_ps1_dith && lit_build(&ps1L, lit_u[0], ps1_vert_src_l, ps1_frag_src_dl) && lit_build(&ps1oL, lit_u[1], ps1_vert_src_l, ps1_frag_src_odl);
     { FILE *lf_ = fopen("ux0:data/bbpsx/light_off.txt", "rb"); if (lf_) { fclose(lf_); g_lit_user = 0; maplog("lighting: OFF (light_off.txt)%s%s", "", ""); } lf_ = fopen("ux0:data/bbpsx/light.txt", "r"); if (lf_) { int v_ = 1; if (fscanf(lf_, "%d", &v_) == 1) g_lit_user = v_ ? 1 : 0; fclose(lf_); } g_lit_okv = lit_ok; }
     { FILE *wf_ = fopen("ux0:data/bbpsx/wlg_face.txt", "r"); if (wf_) { float w_; if (fscanf(wf_, "%f", &w_) == 1) { g_wlg_face = w_; g_wlg_file = 1; } fclose(wf_); } }
+    g_ares_on = !file_exists_("ux0:data/bbpsx/autores_off.txt");
+    g_ob_lvl = 0; g_ob_bad = 1; remove("ux0:data/bbpsx/oblur.txt");      /* ob_removed: object blur is switched off for good (the code stays, nothing runs it; an old oblur.txt is deleted so it cannot come back) */
     { FILE *mf_ = fopen("ux0:data/bbpsx/mblur.txt", "r"); if (mf_) { int v_ = 0; if (fscanf(mf_, "%d", &v_) == 1 && v_ >= 0 && v_ <= 5) g_mb_lvl = v_; fclose(mf_); } }
-    { FILE *ff_ = fopen("ux0:data/bbpsx/fps.txt", "r"); if (ff_) { int v_ = 0; if (fscanf(ff_, "%d", &v_) == 1 && (v_ == 60 || v_ == 30 || v_ == 24)) g_fps_cap = v_; fclose(ff_); } }
+    { FILE *ff_ = fopen("ux0:data/bbpsx/fps.txt", "r"); if (ff_) { int v_ = 0; if (fscanf(ff_, "%d", &v_) == 1 && (v_ == 60 || v_ == 30 || v_ == 24)) g_fps_cap = v_; else if (v_ == 45) g_fps_cap = 30;      /* (a saved 45 becomes 30) */ fclose(ff_); } }
     { float d_; FILE *df_ = fopen("ux0:data/bbpsx/dark.txt", "r"); if (df_) { if (fscanf(df_, "%f", &d_) == 1 && d_ >= 0.0f && d_ <= 0.7f) g_dark = d_; fclose(df_); } }
     { float k_; FILE *kf_ = fopen("ux0:data/bbpsx/fog_k.txt", "r"); if (kf_) { if (fscanf(kf_, "%f", &k_) == 1 && k_ >= 0.3f && k_ <= 1.0f) g_fog_k = k_; fclose(kf_); } kf_ = fopen("ux0:data/bbpsx/fog_dist.txt", "r"); if (kf_) { float d_ = 0.0f; if (fscanf(kf_, "%f", &d_) == 1 && d_ >= 8.0f && d_ <= 150.0f) g_fog_def = d_; fclose(kf_); } kf_ = fopen("ux0:data/bbpsx/stick_noy.txt", "r"); if (kf_) { int n_ = 0; if (fscanf(kf_, "%d", &n_) == 1) g_noy = n_ ? 1 : 0; fclose(kf_); } }
     { float a_; FILE *lf_ = fopen("ux0:data/bbpsx/light_amb.txt", "r"); if (lf_) { if (fscanf(lf_, "%f", &a_) == 1 && a_ >= 0.3f && a_ <= 1.3f) g_lit_amb = a_; fclose(lf_); } lf_ = fopen("ux0:data/bbpsx/light_int.txt", "r"); if (lf_) { if (fscanf(lf_, "%f", &a_) == 1 && a_ >= 0.1f && a_ <= 3.0f) g_lit_int = a_; fclose(lf_); } }
     maplog("lighting shader: %s%s", lit_ok ? "on" : "off (the compiler refused it)", "");
     maplog("ps1 opaque fast path: %s%s", ps1o_ok ? "on" : "off", "");
     maplog("ps1 fog: %s%s", g_ps1_dith ? "dithered" : "plain (the compiler refused the dither shader)", "");      maplog("ps1 texture dither: %s%s", g_ps1_tdith ? "on" : "off (plain shader)", "");      // dither_fog
-    int use_ps1 = ps1_ok, snap_on = cfg_snap;
+    int use_ps1 = ps1_ok, snap_on = 0; remove("ux0:data/bbpsx/snap.txt");      /* snap_removed: vertex snapping is off for good and has no menu row */
     {   // grey 1x1 texture for parts that have no texture
         uint8_t grey[4] = {128, 128, 128, 255};
         glGenTextures(1, &whiteTex);
@@ -17186,6 +18135,9 @@ int main(void) {
     int a_jst = hunter_ok ? hunter_anim_pick("SprintJumpStart", NULL) : -1, a_jen = hunter_ok ? hunter_anim_pick("SprintJumpEnd", NULL) : -1; float jump_t = -1.0f, jland_t = -1.0f, spr_gap = -1.0f; int spr_was = 0, circ_eat = 0;      // player_jump: X with nothing to interact with; the Hunter's own sprint-jump start / end animations (make_jumpanims.sh)
     int a_heal = -1; const char *heal_names[] = { "Heal", "BloodVial", "Vial", "Drink", "UseItem", "Item", "Consume", "Injection" };
     for (unsigned k = 0; hunter_ok && a_heal < 0 && k < sizeof heal_names / sizeof *heal_names; k++) a_heal = hunter_anim_pick(heal_names[k], NULL);
+    int a_mbox = -1; if (hunter_ok) {      /* mbox_anim: any Hunter animation with "musicbox" in its name (not a stagger); every candidate is written to the maplog once */
+        for (uint32_t i_ = 0; i_ < H.nA; i_++) if (ci_has(H.anim[i_].name, "music")) { char t_[120]; snprintf(t_, sizeof t_, "hunter anim %u: %s (%d frames)", (unsigned)i_, H.anim[i_].name, (int)H.anim[i_].nf); maplog("%s%s", t_, ""); if (a_mbox < 0 && ci_has(H.anim[i_].name, "box") && !ci_has(H.anim[i_].name, "stagger")) a_mbox = (int)i_; }
+        maplog(a_mbox >= 0 ? "music box animation: found%s%s" : "music box animation: none in hunter_anims%s%s", "", ""); }
     int a_heal_keep = a_heal, a_throw = -1; { const char *tn_[3] = { "ThrowQuick", "ThrowDefault", "Throw" }; for (int k = 0; hunter_ok && a_throw < 0 && k < 3; k++) a_throw = hunter_anim_pick(tn_[k], NULL); }      // throwables: the item-throw pose, if the animations have one
     int a_wlg_s = hunter_ok ? hunter_anim_pick("WLGrabbedStart", NULL) : -1, a_wlg_l = hunter_ok ? hunter_anim_pick("WLGrabbedLoop", NULL) : -1;
     int pgo_seen = 0; float pstag_t = -1.0f, pstag_dur = 2.0f; int a_vicm = hunter_ok ? hunter_anim_pick("Visceraled", NULL) : -1;
@@ -17195,6 +18147,7 @@ int main(void) {
     if (hunter_ok && a_pcnt < 0) a_pcnt = hunter_anim_pick("Big", NULL);                 // not in hunter.bin yet: the big hurt reaction stands in
     if (hunter_ok && a_pvis < 0) a_pvis = hunter_anim_pick("Big", NULL);
     if (a_vicm < 0) a_vicm = a_pcnt;
+    g_trch_anim = hunter_ok ? hunter_anim_find("HunterTrch_Atk1") : -1; if (hunter_ok && g_trch_anim < 0) g_trch_anim = hunter_anim_pick("Trch_Atk", NULL); { char t_[80]; snprintf(t_, sizeof t_, "torch swing animation: %d", g_trch_anim); maplog("%s%s", t_, ""); }      /* torch_swing */
     int a_shoot = hunter_ok ? hunter_anim_pick("ShootPistol", NULL) : -1, a_visc = hunter_ok ? hunter_anim_pick("Visceral", NULL) : -1;
     int flame_on = 0; float flame_clk = 0.0f, flame_hit_t = 0.0f; int a_flame = hunter_ok ? hunter_anim_has("SprayerShootIdle") : -1, a_fl_mv[4] = { hunter_ok ? hunter_anim_has("SprayerShootWalkF") : -1, hunter_ok ? hunter_anim_has("SprayerShootWalkB") : -1, hunter_ok ? hunter_anim_has("SprayerShootWalkL") : -1, hunter_ok ? hunter_anim_has("SprayerShootWalkR") : -1 };
     float since_gun = 99.0f, gun_t = -1.0f, gun_dur = 0.0f, gun_fire_t = 0.0f, visc_t = -1.0f, visc_dur = 1.0f, visc_hf = 0.5f, visc_tx = 0.0f, visc_ty = 0.0f; int gun_fired = 0, visc_idx = -1, visc_done = 0, bullets = g_start_bullets;
@@ -17433,8 +18386,13 @@ int main(void) {
         } else if (g_dlg_open) {      // eileen_npc: X = next line (the last one closes), O = close
             unsigned p0 = pad.buttons & ~prev_buttons;
             if (g_dlg_cont && g_dlg_n == 3 && g_dlg_snd[0] == S_GH_5) { uint64_t nw_ = sceKernelGetProcessTimeWide(); static uint64_t lw_; float d_ = (lw_ && g_dlg_t > 0.0f) ? (float)(nw_ - lw_) / 1000000.0f : 0.001f; lw_ = nw_; if (d_ > 0.1f) d_ = 0.1f; g_dlg_t += d_; int pg_ = g_dlg_t >= 19.4f ? 2 : (g_dlg_t >= 7.65f ? 1 : 0); if (pg_ > g_dlg_i) g_dlg_i = pg_; }      // sub_sync: his refusal is one 23 s recording; the three subtitle pages follow it (page 2 at 7.65 s, page 3 at 19.4 s)
+            if (GL_ASK) {      /* little_girl: X = help (she gives the Music Box and carries on), O = refuse (she says goodbye; ask her again any time) */
+                if (p0 & SCE_CTRL_CROSS) { g_gl_ask = -1; inv_add("MusicBox", "MUSIC BOX", 2, 1); g_story |= 128; story_save(); say("Received Music Box"); snd_play(S_PICKUP, 1.0f); snd_stop_dlg(); if (++g_dlg_i >= g_dlg_n) dlg_close(); else dlg_voice(); }
+                else if (p0 & SCE_CTRL_CIRCLE) { g_gl_ask = -1; g_dlg_n = g_dlg_i + 1; g_dlg[g_dlg_n++] = "Thanks for chatting."; g_dlg[g_dlg_n++] = "Take care, on your hunt."; snd_stop_dlg(); g_dlg_i++; dlg_voice(); }
+            } else {
             if (p0 & SCE_CTRL_CROSS) { if (g_dlg_cont) { snd_stop_dlg(); dlg_close(); } else { snd_stop_dlg(); if (++g_dlg_i >= g_dlg_n) dlg_close(); else dlg_voice(); } }      // while the one long clip runs X skips the rest of it
-            if (p0 & SCE_CTRL_CIRCLE) { snd_stop_dlg(); dlg_close(); g_wm_open = 0; }      // tomb_circle: at the Dream's tombstone the messenger's note and the travel list open together, so O shuts both
+            if (p0 & SCE_CTRL_CIRCLE) { snd_stop_dlg(); dlg_close(); g_wm_open = 0; }
+            }      // tomb_circle: at the Dream's tombstone the messenger's note and the travel list open together, so O shuts both
             if (dead_t >= 0.0f || fade_st != 0) { g_dlg_open = 0; g_note_who = -1; }
             if (g_dlg_open && g_dlg_who < 0 && !g_dlg_arena && hypotf(g_win_x - pl.x, g_win_y - pl.y) > 6.0f) dlg_close();      // win_npc: walk away and it closes
             if (g_dlg_open && g_dlg_who >= 0 && g_dlg_who < n_en && !g_dlg_arena && hypotf(ENS[g_dlg_who].p.x - pl.x, ENS[g_dlg_who].p.y - pl.y) > 6.0f) dlg_close();      // talk_walk: walk 6 m away and it closes
@@ -17451,6 +18409,7 @@ int main(void) {
                     else { rush_snap(); g_rush = 1; g_rush_i = 0; g_rush_time = 0.0f; g_rush_ask = 0.0f; g_rush_clr = -1.0f; g_rush_heal = 1; if (g_gas_dead) g_gas_redo = 1; if (g_cb_dead) g_cb_redo = 1; if (g_gb_dead) g_gb_redo = 1; snd_play(S_LANTERN, 1.0f); say("BOSS RUSH: PRESS X AT THE TOMBSTONE"); maplog("boss rush: started%s%s", "", ""); }
                 } else { snd_play(S_UIBAD, 0.8f); say("RANDOMIZER: COMING SOON"); }
             }
+            else if ((p0 & SCE_CTRL_CROSS) && g_wm_n > 0 && fade_st == 0 && g_wm[g_wm_sel].n > 0 && !strcasecmp(g_wm[g_wm_sel].map, "gascoignearena") && fight_lamp_off()) lamp_off_pop();      /* fight_lamp: it stays on the list, it just does not work */
             else if ((p0 & SCE_CTRL_CROSS) && g_wm_n > 0 && fade_st == 0) {
                 WmEnt *E = &g_wm[g_wm_sel]; g_wm_open = 0;
                 if (E->n > 0) { g_lamp_set = 1; snprintf(g_lamp_map, sizeof g_lamp_map, "%s", E->map); g_lamp_x = E->x; g_lamp_y = E->y; g_lamp_z = E->z; }
@@ -17471,7 +18430,7 @@ int main(void) {
               if (g_doors_free < 0) g_doors_free = file_exists_("ux0:data/bbpsx/free_doors.txt") ? 1 : 0;
               snprintf(g_sys_txt[26], 32, ng_bosses() < 5 ? "NEW GAME PLUS  %d OF 5 BOSSES" : (g_ng_conf ? "NEW GAME PLUS  X AGAIN" : "NEW GAME PLUS  CYCLE %d"), ng_bosses() < 5 ? ng_bosses() : g_ng + 1); snprintf(g_sys_txt[0], 32, "RESUME"); snprintf(g_sys_txt[1], 32, "REST  REFILL AND RESPAWN"); snprintf(g_sys_txt[2], 32, "RETURN TO SPAWN");
               snprintf(g_sys_txt[3], 32, "NPC  RESET INTERACTIONS"); snprintf(g_sys_txt[4], 32, "NPC  NEXT STAGE (NOW %d)", g_gas_dead ? 2 : 1);
-              { static const char *N_[7] = { "WEREWOLF", "RABID DOG", "TROLL", "DOG RAT", "CROW DOG", "GIANT PIG", "WERE PIG" }; static const int T_[7] = { 5, 6, 7, 12, 14, 15, 16 }; snprintf(g_sys_txt[25], 32, "DEBUG SPAWN  %s%s  <>", N_[g_dbg_ty], en_have[T_[g_dbg_ty]] ? "" : " (NOT LOADED)"); } snprintf(g_sys_txt[31], 32, g_rst_conf ? "PRESS X AGAIN TO RESET" : "RESET GRAPHICS TO DEFAULT"); snprintf(g_sys_txt[30], 32, "DEBUG  MAP EDITOR  %s", g_te_on ? "ON" : "OFF"); snprintf(g_sys_txt[5], 32, "FREE DOORS  %s", g_doors_free ? "ON" : "OFF"); snprintf(g_sys_txt[6], 32, "VERTEX SNAP  %s", snap_on ? "ON" : "OFF"); snprintf(g_sys_txt[7], 32, "PS1 SHADER  %s", use_ps1 ? "ON" : "OFF"); snprintf(g_sys_txt[8], 32, "FOG  %s  DIST %d  <>", g_fog_on ? "ON" : "OFF", (int)(g_fog_end + 0.5f)); snprintf(g_sys_txt[9], 32, "DEBUG  BOSSES ALL ALIVE"); snprintf(g_sys_txt[10], 32, "DEBUG  BOSSES ALL DEAD"); snprintf(g_sys_txt[11], 32, "LEFT HANDED  %s", g_lefty ? "ON" : "OFF"); snprintf(g_sys_txt[12], 32, "DEBUG  FREE CAM  %s", flying ? "ON" : "OFF"); snprintf(g_sys_txt[13], 32, "DEBUG  DOOR TINT  %s", g_ldr_tint ? "ON" : "OFF"); { int ni_ = ldr_nearest(flying ? fly_x : pl.x, flying ? fly_y : pl.y); snprintf(g_sys_txt[14], 32, "DEBUG  NEAREST DOOR TINT  %s", ni_ < 0 ? "NONE" : (ld_dis[ni_] ? "OFF" : "ON")); } snprintf(g_sys_txt[15], 32, "DEBUG  PANEL EDITOR  %s", g_pe_on ? "ON" : "OFF"); snprintf(g_sys_txt[16], 32, "SCANLINES  %s", (g_crt & 1) ? "ON" : "OFF"); snprintf(g_sys_txt[18], 32, "CRT FILTER  %s", (g_crt & 2) ? "ON" : "OFF"); snprintf(g_sys_txt[19], 32, "LIGHTING  %s", !g_lit_okv ? "UNAVAILABLE" : (g_lit_user ? "ON" : "OFF")); snprintf(g_sys_txt[10], 32, "DEBUG  GEHRMAN FIGHT"); snprintf(g_sys_txt[17], 32, g_sys_conf ? "PRESS X AGAIN TO EXIT" : "EXIT TO MAIN MENU"); if (g_lowfb) snprintf(g_sys_txt[20], 32, "3D RESOLUTION  %dX%d  <>", g_r3w, g_r3h); else snprintf(g_sys_txt[20], 32, "3D RESOLUTION  SET PS1HUD"); if (g_lit_okv) snprintf(g_sys_txt[21], 32, "AMBIENT LIGHT  %d  <>", (int)(g_lit_amb * 100.0f + 0.5f)); else snprintf(g_sys_txt[21], 32, "AMBIENT LIGHT  UNAVAILABLE"); snprintf(g_sys_txt[22], 32, "FOG CLOSENESS  %d%%  <>", (int)(g_fog_k * 100.0f + 0.5f)); snprintf(g_sys_txt[24], 32, "DARKNESS  %d%%  <>", (int)(g_dark * 100.0f + 0.5f)); snprintf(g_sys_txt[27], 32, "SOUND VOLUME  %d%%  <>", g_vlm_pc[0]); snprintf(g_sys_txt[28], 32, "BACKGROUND VOLUME  %d%%  <>", g_vlm_pc[1]); snprintf(g_sys_txt[29], 32, "VOICE VOLUME  %d%%  <>", g_vlm_pc[2]); snprintf(g_sys_txt[23], 32, "RIGHT STICK Y  %s", g_noy ? "OFF" : "ON"); snprintf(g_sys_txt[32], 32, "FPS CAP  %d  <>", g_fps_cap); snprintf(g_sys_txt[33], 32, "MOTION BLUR  %s  <>", MB_NAMES[g_mb_lvl]); }
+              { static const char *N_[7] = { "WEREWOLF", "RABID DOG", "TROLL", "DOG RAT", "CROW DOG", "GIANT PIG", "WERE PIG" }; static const int T_[7] = { 5, 6, 7, 12, 14, 15, 16 }; snprintf(g_sys_txt[25], 32, "DEBUG SPAWN  %s%s  <>", N_[g_dbg_ty], en_have[T_[g_dbg_ty]] ? "" : " (NOT LOADED)"); } snprintf(g_sys_txt[31], 32, g_rst_conf ? "PRESS X AGAIN TO RESET" : "RESET GRAPHICS TO DEFAULT"); snprintf(g_sys_txt[30], 32, "TEXTURE EDITOR  %s", g_te_on ? "ON" : "OFF"); snprintf(g_sys_txt[5], 32, "FREE DOORS  %s", g_doors_free ? "ON" : "OFF"); snprintf(g_sys_txt[6], 32, "VERTEX SNAP  %s", snap_on ? "ON" : "OFF"); snprintf(g_sys_txt[7], 32, "PS1 SHADER  %s", use_ps1 ? "ON" : "OFF"); snprintf(g_sys_txt[8], 32, "FOG  %s  DIST %d  <>", g_fog_on ? "ON" : "OFF", (int)(g_fog_end + 0.5f)); snprintf(g_sys_txt[9], 32, "DEBUG  BOSSES ALL ALIVE"); snprintf(g_sys_txt[10], 32, "DEBUG  BOSSES ALL DEAD"); snprintf(g_sys_txt[11], 32, "LEFT HANDED  %s", g_lefty ? "ON" : "OFF"); snprintf(g_sys_txt[12], 32, "DEBUG  FREE CAM  %s", flying ? "ON" : "OFF"); snprintf(g_sys_txt[13], 32, "DEBUG  DOOR TINT  %s", g_ldr_tint ? "ON" : "OFF"); { int ni_ = ldr_nearest(flying ? fly_x : pl.x, flying ? fly_y : pl.y); snprintf(g_sys_txt[14], 32, "DEBUG  NEAREST DOOR TINT  %s", ni_ < 0 ? "NONE" : (ld_dis[ni_] ? "OFF" : "ON")); } snprintf(g_sys_txt[15], 32, "PANEL EDITOR  %s", g_pe_on ? "ON" : "OFF"); snprintf(g_sys_txt[16], 32, "SCANLINES  %s", (g_crt & 1) ? "ON" : "OFF"); snprintf(g_sys_txt[18], 32, "CRT VIGNETTE AND BAND  %s", (g_crt & 2) ? "ON" : "OFF"); snprintf(g_sys_txt[36], 32, "CRT STYLE  %s  <>", g_crt == 0 ? "OFF" : (g_crt == 3 ? "BASIC" : (g_crt == 31 ? "FULL" : "CUSTOM"))); snprintf(g_sys_txt[37], 32, "ADVANCED DISPLAY SETTINGS"); snprintf(g_sys_txt[42], 32, "EDITORS"); snprintf(g_sys_txt[43], 32, "OBJECT EDITOR  %s", g_oe_on ? "ON" : "OFF"); snprintf(g_sys_txt[44], 32, "ENEMY PLACER  %s", g_ep_on ? "ON" : "OFF"); snprintf(g_sys_txt[38], 32, "PHOSPHOR MASK  %s", (g_crt & 4) ? "ON" : "OFF"); snprintf(g_sys_txt[39], 32, "SCREEN FRAME AND GLARE  %s", (g_crt & 8) ? "ON" : "OFF"); snprintf(g_sys_txt[40], 32, "SIGNAL NOISE  %s", (g_crt & 16) ? "ON" : "OFF"); snprintf(g_sys_txt[41], 32, "BACK"); snprintf(g_sys_txt[19], 32, "LIGHTING  %s", !g_lit_okv ? "UNAVAILABLE" : (g_lit_user ? "ON" : "OFF")); snprintf(g_sys_txt[10], 32, "DEBUG  GEHRMAN FIGHT"); snprintf(g_sys_txt[17], 32, g_sys_conf ? "PRESS X AGAIN TO EXIT" : "EXIT TO MAIN MENU"); if (g_lowfb) snprintf(g_sys_txt[20], 32, "3D RESOLUTION  %dX%d  <>", g_r3w, g_r3h); else snprintf(g_sys_txt[20], 32, "3D RESOLUTION  SET PS1HUD"); if (g_lit_okv) snprintf(g_sys_txt[21], 32, "AMBIENT LIGHT  %d  <>", (int)(g_lit_amb * 100.0f + 0.5f)); else snprintf(g_sys_txt[21], 32, "AMBIENT LIGHT  UNAVAILABLE"); snprintf(g_sys_txt[22], 32, "FOG CLOSENESS  %d%%  <>", (int)(g_fog_k * 100.0f + 0.5f)); snprintf(g_sys_txt[24], 32, "DARKNESS  %d%%  <>", (int)(g_dark * 100.0f + 0.5f)); snprintf(g_sys_txt[27], 32, "SOUND VOLUME  %d%%  <>", g_vlm_pc[0]); snprintf(g_sys_txt[28], 32, "BACKGROUND VOLUME  %d%%  <>", g_vlm_pc[1]); snprintf(g_sys_txt[29], 32, "VOICE VOLUME  %d%%  <>", g_vlm_pc[2]); snprintf(g_sys_txt[23], 32, "RIGHT STICK Y  %s", g_noy ? "OFF" : "ON"); snprintf(g_sys_txt[32], 32, "FPS CAP  %d  <>", g_fps_cap); snprintf(g_sys_txt[33], 32, "MOTION BLUR  %s  <>", MB_NAMES[g_mb_lvl]); snprintf(g_sys_txt[35], 32, "OBJECT BLUR  %s  <>", g_ob_bad ? "UNAVAILABLE" : OB_NAMES[g_ob_lvl]); snprintf(g_sys_txt[34], 32, "AUTO RESOLUTION  %s", g_ares_on ? "ON" : "OFF"); }
             if (p0 & SCE_CTRL_START) g_inv_open = 0;
             else if (g_mn_scr == 0) {
                 if ((p0 & SCE_CTRL_LEFT) && g_mn_col > 0) g_mn_col--;
@@ -17479,7 +18438,7 @@ int main(void) {
                 if ((p0 & SCE_CTRL_UP) && g_mn_row > 0) { g_mn_row--; if (g_mn_col > NC_[g_mn_row] - 1) g_mn_col = NC_[g_mn_row] - 1; }
                 if ((p0 & SCE_CTRL_DOWN) && g_mn_row < 3) { g_mn_row++; if (g_mn_col > NC_[g_mn_row] - 1) g_mn_col = NC_[g_mn_row] - 1; }
                 if (p0 & SCE_CTRL_CROSS) {
-                    if (g_mn_row == 0) { g_mn_scr = g_mn_col + 1; g_mn_assign = -1; g_inv_tab = 0; g_inv_sel = 0; g_sys_sel = 0; g_sys_conf = 0; }
+                    if (g_mn_row == 0) { g_mn_scr = g_mn_col + 1; g_mn_assign = -1; g_inv_tab = 0; g_inv_sel = 0; g_sys_sel = 0; g_sys_conf = 0; g_sys_pg = 0; }
                     else if (g_mn_row == 3) { g_mn_scr = 1; g_mn_assign = g_mn_col; g_inv_tab = 0; g_inv_sel = 0; }
                     else if (g_mn_row == 2) { g_mn_scr = 1; g_mn_assign = 20 + g_mn_col; g_inv_tab = 0; g_inv_sel = 0; }
                     else if (g_mn_row == 1) { g_mn_scr = 1; g_mn_assign = 10 + g_mn_col; g_inv_tab = 0; g_inv_sel = 0; }
@@ -17518,14 +18477,22 @@ int main(void) {
                 if (SYS_MAP[g_sys_sel] == 24 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) { float d_ = g_dark + ((p0 & SCE_CTRL_RIGHT) ? 0.05f : -0.05f); if (d_ < 0.0f) d_ = 0.0f; if (d_ > 0.7f) d_ = 0.7f; g_dark = d_; FILE *df_ = fopen("ux0:data/bbpsx/dark.txt", "w"); if (df_) { fprintf(df_, "%.2f\n", d_); fclose(df_); } }
                 if (SYS_MAP[g_sys_sel] == 22 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) { float k_ = g_fog_k + ((p0 & SCE_CTRL_RIGHT) ? 0.1f : -0.1f); if (k_ < 0.3f) k_ = 0.3f; if (k_ > 1.0f) k_ = 1.0f; g_fog_k = k_; glFogf(GL_FOG_END, FOGV_END); FILE *kf_ = fopen("ux0:data/bbpsx/fog_k.txt", "w"); if (kf_) { fprintf(kf_, "%.2f\n", k_); fclose(kf_); } }
                 if (SYS_MAP[g_sys_sel] == 25 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) g_dbg_ty = (g_dbg_ty + ((p0 & SCE_CTRL_RIGHT) ? 1 : 6)) % 7;      // dbg_spawn
-                if (SYS_MAP[g_sys_sel] == 20 && g_lowfb && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) lowres_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1);
+                if (SYS_MAP[g_sys_sel] == 20 && g_lowfb && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) { g_r3_auto = 0; lowres_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1); }
                 if (SYS_MAP[g_sys_sel] == 32 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) fps_cap_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1);
                 if (SYS_MAP[g_sys_sel] == 33 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) mb_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1);
+                if (SYS_MAP[g_sys_sel] == 35 && !g_ob_bad && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) ob_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1);
+                if (SYS_MAP[g_sys_sel] == 34 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) ares_toggle();
+                if (SYS_MAP[g_sys_sel] == 36 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) { crt_style_step((p0 & SCE_CTRL_RIGHT) ? 1 : -1); }      /* crt_style */
                 if (SYS_MAP[g_sys_sel] == 8 && (p0 & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {      // fog_sky: the fog distance, 4 m at a time
                     float d_ = g_fog_end + ((p0 & SCE_CTRL_RIGHT) ? 2.0f : -2.0f); if (d_ < 8.0f) d_ = 8.0f; if (d_ > 150.0f) d_ = 150.0f; g_fog_user = g_fog_def = d_; g_fog_end = d_; glFogf(GL_FOG_END, FOGV_END); { FILE *ff_ = fopen("ux0:data/bbpsx/fog_dist.txt", "w"); if (ff_) { fprintf(ff_, "%.0f\n", d_); fclose(ff_); } }      /* fog_one: one distance for all maps */
                 }
                 if (p0 & SCE_CTRL_CROSS) {
                     if (SYS_MAP[g_sys_sel] == 0) g_inv_open = 0;
+                    else if (SYS_MAP[g_sys_sel] == 36) crt_style_step(1);
+                    else if (SYS_MAP[g_sys_sel] == 37) { g_sys_pg = 1; g_sys_sel = 0; g_sys_conf = 0; g_rst_conf = 0; }
+                    else if (SYS_MAP[g_sys_sel] == 41) { g_sys_sel = g_sys_pg == 2 ? 10 : 8; g_sys_pg = 0; g_sys_conf = 0; }
+                    else if (SYS_MAP[g_sys_sel] == 42) { g_sys_pg = 2; g_sys_sel = 1; g_sys_conf = 0; g_rst_conf = 0; }      /* editors_page */
+                    else if (SYS_MAP[g_sys_sel] >= 38 && SYS_MAP[g_sys_sel] <= 40) { g_crt ^= 4 << (SYS_MAP[g_sys_sel] - 38 == 0 ? 0 : (SYS_MAP[g_sys_sel] - 38 == 1 ? 1 : 2)); crt_save(); }
                     else if (SYS_MAP[g_sys_sel] == 1) { g_menu_rest = 1; g_inv_open = 0; snd_play(S_LANTERN, 0.8f); }
                     else if (SYS_MAP[g_sys_sel] == 2) { g_menu_spawn = 1; g_inv_open = 0; }
                     else if (SYS_MAP[g_sys_sel] == 3) {      // npc_debug: forget every NPC conversation (Eileen met, the arena scene, the Crow Hunter Badge)
@@ -17562,13 +18529,20 @@ int main(void) {
                     }
                     else if (SYS_MAP[g_sys_sel] == 13) { g_ldr_tint = !g_ldr_tint; say(g_ldr_tint ? "DOOR TINT ON" : "DOOR TINT OFF"); }
                     else if (SYS_MAP[g_sys_sel] == 14) { int ni_ = ldr_nearest(flying ? fly_x : pl.x, flying ? fly_y : pl.y); if (ni_ >= 0) { ld_dis[ni_] = !ld_dis[ni_]; ldr_dis_save(); char t_[64]; snprintf(t_, sizeof t_, "%s %s", ldrs[ni_].name, ld_dis[ni_] ? "OFF" : "ON"); say(t_); } }
+                    else if (SYS_MAP[g_sys_sel] == 43 || SYS_MAP[g_sys_sel] == 44) {      /* obj_editor / enemy_placer: on = free cam + their controls */
+                        int *on_ = SYS_MAP[g_sys_sel] == 43 ? &g_oe_on : &g_ep_on; *on_ = !*on_;
+                        if (*on_) { g_pe_on = 0; g_te_on = 0; if (on_ == &g_oe_on) g_ep_on = 0; else g_oe_on = 0; if (!flying) { flying = 1; fly_x = pl.x; fly_y = pl.y; fly_z = pl.z + PL_EYE; } }
+                        else if (flying) { flying = 0; pl.x = fly_x; pl.y = fly_y; pl.z = fly_z - PL_EYE; pl.vz = 0; pl.grounded = 0; }
+                        if (!g_oe_on && g_oe_sel >= 0) { int k_ = oe_find(g_oe_sel); if (k_ >= 0) { oe_commit(k_, 1); oe_save(cur_map); } g_oe_sel = -1; batch_free(); }
+                        g_inv_open = 0; say(on_ == &g_oe_on ? (g_oe_on ? "OBJECT EDITOR ON" : "OBJECT EDITOR OFF") : (g_ep_on ? "ENEMY PLACER ON" : "ENEMY PLACER OFF"));
+                    }
                     else if (SYS_MAP[g_sys_sel] == 15) {      /* panel_editor: on = free cam + the panel controls */
-                        g_pe_on = !g_pe_on; if (g_pe_on) { g_te_on = 0; if (!flying) { flying = 1; fly_x = pl.x; fly_y = pl.y; fly_z = pl.z + PL_EYE; } }
+                        g_pe_on = !g_pe_on; if (g_pe_on) { g_te_on = 0; g_oe_on = 0; g_ep_on = 0; if (!flying) { flying = 1; fly_x = pl.x; fly_y = pl.y; fly_z = pl.z + PL_EYE; } }
                         else if (flying) { flying = 0; pl.x = fly_x; pl.y = fly_y; pl.z = fly_z - PL_EYE; pl.vz = 0; pl.grounded = 0; }
                         g_inv_open = 0; say(g_pe_on ? "PANEL EDITOR ON" : "PANEL EDITOR OFF");
                     }
                     else if (SYS_MAP[g_sys_sel] == 30) {      // texture_editor: on = free cam + the pick / flick controls
-                        g_te_on = !g_te_on; if (g_te_on) { g_pe_on = 0; g_te_nl = 0; if (!flying) { flying = 1; fly_x = pl.x; fly_y = pl.y; fly_z = pl.z + PL_EYE; } }
+                        g_te_on = !g_te_on; if (g_te_on) { g_pe_on = 0; g_oe_on = 0; g_ep_on = 0; g_te_nl = 0; if (!flying) { flying = 1; fly_x = pl.x; fly_y = pl.y; fly_z = pl.z + PL_EYE; } }
                         else if (flying) { flying = 0; pl.x = fly_x; pl.y = fly_y; pl.z = fly_z - PL_EYE; pl.vz = 0; pl.grounded = 0; }      // switching the editor off also leaves the free cam
                         g_inv_open = 0; say(g_te_on ? "TEXTURE EDITOR ON" : "TEXTURE EDITOR OFF");
                     }
@@ -17582,9 +18556,11 @@ int main(void) {
                     else if (SYS_MAP[g_sys_sel] == 16) { g_crt ^= 1; FILE *cf_ = fopen("ux0:data/bbpsx/crt.txt", "w"); if (cf_) { fprintf(cf_, "%d\n", g_crt); fclose(cf_); } say((g_crt & 1) ? "SCANLINES ON" : "SCANLINES OFF"); }      // screen_fx: bit 1 scanlines
                     else if (SYS_MAP[g_sys_sel] == 19) { if (g_lit_okv) { g_lit_user = !g_lit_user; FILE *lf_ = fopen("ux0:data/bbpsx/light.txt", "w"); if (lf_) { fprintf(lf_, "%d\n", g_lit_user); fclose(lf_); } say(g_lit_user ? "LIGHTING ON" : "LIGHTING OFF"); } else say("LIGHTING UNAVAILABLE"); }      // light_toggle: saved in light.txt
                     else if (SYS_MAP[g_sys_sel] == 18) { g_crt ^= 2; FILE *cf_ = fopen("ux0:data/bbpsx/crt.txt", "w"); if (cf_) { fprintf(cf_, "%d\n", g_crt); fclose(cf_); } say((g_crt & 2) ? "CRT FILTER ON" : "CRT FILTER OFF"); }      // bit 2: vignette + rolling band
-                    else if (SYS_MAP[g_sys_sel] == 20) { if (g_lowfb) lowres_step(1); }
+                    else if (SYS_MAP[g_sys_sel] == 20) { if (g_lowfb) { g_r3_auto = 0; lowres_step(1); } }
                     else if (SYS_MAP[g_sys_sel] == 32) fps_cap_step(1);
                     else if (SYS_MAP[g_sys_sel] == 33) mb_step(1);
+                    else if (SYS_MAP[g_sys_sel] == 35) { if (!g_ob_bad) ob_step(1); }
+                    else if (SYS_MAP[g_sys_sel] == 34) ares_toggle();
                     else if (SYS_MAP[g_sys_sel] == 26) {      // ngplus: start the next cycle - the world starts over, you keep everything you are and carry
                         if (ng_bosses() < 5) { say("DEFEAT ALL FIVE BOSSES FIRST"); }
                         else if (!g_ng_conf) { g_ng_conf = 1; say("PRESS X AGAIN TO BEGIN NEW GAME PLUS"); }
@@ -17595,7 +18571,7 @@ int main(void) {
                     else if (SYS_MAP[g_sys_sel] == 23) { g_noy = !g_noy; FILE *nf_ = fopen("ux0:data/bbpsx/stick_noy.txt", "w"); if (nf_) { fprintf(nf_, "%d\n", g_noy); fclose(nf_); } say(g_noy ? "STICK Y OFF" : "STICK Y ON"); }
                     else if (g_sys_conf) g_menu_quit = 1; else g_sys_conf = 1;
                 }
-                if (p0 & SCE_CTRL_CIRCLE) { g_mn_scr = 0; g_sys_conf = 0; }
+                if (p0 & SCE_CTRL_CIRCLE) { if (g_sys_pg) { g_sys_sel = g_sys_pg == 2 ? 10 : 8; g_sys_pg = 0; g_sys_conf = 0; } else { g_mn_scr = 0; g_sys_conf = 0; } }      /* adv_display: O leaves the advanced page first */
             }
             pad.buttons = 0; pad.lx = pad.ly = pad.rx = pad.ry = 128; wm_mask = 1;
         } else if (ok && dead_t < 0.0f && fade_st == 0 && ((pad.buttons & ~prev_buttons) & SCE_CTRL_START)) {      // START opens the menu
@@ -17703,6 +18679,12 @@ int main(void) {
         {   // storage_pos: hold L1 + R1 + O for 2 s in the Hunter's Workshop to put the item storage where you stand (saved in storage_pos.txt)
             static float sp_t = 0.0f; const unsigned sp_m = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_CIRCLE;
             if ((pad.buttons & sp_m) == sp_m && dead_t < 0.0f && fade_st == 0 && !g_inv_open && !g_dlg_open && !flying && !strcasecmp(cur_map, "huntersworkshop")) { sp_t += dt; if (sp_t > 2.0f) { sp_t = 0.0f; store_near_r(0, 0, 0, 0); g_store_pt[0] = pl.x; g_store_pt[1] = pl.y; g_store_pt[2] = pl.z; g_store_set = 1; FILE *sf_ = fopen("ux0:data/bbpsx/storage_pos.txt", "w"); if (sf_) { fprintf(sf_, "%.2f %.2f %.2f\n", pl.x, pl.y, pl.z); fclose(sf_); } say("ITEM STORAGE PLACED HERE"); snd_play(S_LANTERN, 0.8f); } } else sp_t = 0.0f;
+        }
+        {   /* chapel_note_pos: hold L1 + R1 + O for 2 s in the Oedon Chapel to put the note's table 1 m in front of you, its long side across your view (saved in chapel_note.txt) */
+            static float cn_t = 0.0f; const unsigned cn_m = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_CIRCLE;
+            if ((pad.buttons & cn_m) == cn_m && dead_t < 0.0f && fade_st == 0 && !g_inv_open && !g_dlg_open && !flying && !strcasecmp(cur_map, "oedonchapel")) { cn_t += dt; if (cn_t > 2.0f) { cn_t = 0.0f;
+                float ax_ = pl.x + cosf(face) * 1.0f, ay_ = pl.y + sinf(face) * 1.0f, ayw_ = face + 1.5708f; FILE *cf_ = fopen("ux0:data/bbpsx/chapel_note.txt", "w"); if (cf_) { fprintf(cf_, "%.2f %.2f %.3f\n", ax_, ay_, ayw_); fclose(cf_); }
+                g_cn_map[0] = 0; g_fl_key = -1; say("CHAPEL NOTE MOVED HERE"); snd_play(S_LANTERN, 0.8f); } } else cn_t = 0.0f;
         }
         if (((pressed & SCE_CTRL_START) && dead_t >= 0.0f) || g_menu_spawn) {      // dead + START, or the System menu: back to the spawn point
             g_menu_spawn = 0;
@@ -17923,14 +18905,15 @@ int main(void) {
                 if (!g_lay_ok) { a_prev = a_cur; t_prev = t_cur; a_cur = a_2htr; t_cur = xform_to ? 0.0f : (H.anim[a_2htr].nf - 1) / H.anim[a_2htr].fps; blend = 1.0f; blend_len = 0.10f; }
             } else cl_open = !cl_open;
         }
-        if (hunter_ok && H.nWA && wpn_r_xform() && (pressed & SCE_CTRL_SQUARE) && xform_t < 0.0f && attack_t < 0.0f && hurt_t < 0.0f && heal_t < 0.0f && dodge_t < 0.0f && gun_t < 0.0f && visc_t < 0.0f) {
-            xform_to = !cl_open;                                          // SQUARE: transform the cleaver
+        if (hunter_ok && H.nWA && wpn_r_xform() && (pressed & SCE_CTRL_SQUARE) && xform_t < 0.0f && hurt_t < 0.0f && heal_t < 0.0f && dodge_t < 0.0f && gun_t < 0.0f && visc_t < 0.0f) {
+            xform_to = !cl_open;                                          // SQUARE: transform the cleaver      /* xform_mid_attack: allowed in the middle of a swing too (the swing carries on, only the weapon changes shape) */
+            if (attack_t >= 0.0f && atk_mult < 1.19f) { atk_mult *= 1.2f; maplog("transform mid-swing: this swing hits 20 percent harder%s%s", "", ""); }      /* xform_bonus: the reward for doing it (once per swing; atk_mult starts at 1 with every new attack) */
             if (wpn_r() != 11) wxform();
             wa_cur = xform_to ? wa_open : wa_close; xform_dur = weapon_len(wa_cur); wt = 0.0f; xform_t = 0.0f;
             if (wa_cur < 0) { cl_open = xform_to; xform_t = -1.0f; }
             { char b[200]; snprintf(b, sizeof b, "square to=%d anim=%d dur=%.2f", xform_to, wa_cur, xform_dur); maplog("%s%s", b, ""); }
         }
-        if (g_menu_snap) { snap_on = !snap_on; g_menu_snap = 0; }          // System menu: vertex snapping on/off
+        if (g_menu_snap) { g_menu_snap = 0; }          // System menu: vertex snapping on/off
         if (g_menu_ps1) { if (ps1_ok) use_ps1 = !use_ps1; g_menu_ps1 = 0; }      // System menu: PS1 shader / plain renderer
         if ((pressed & (g_lefty ? SCE_CTRL_LEFT : SCE_CTRL_RIGHT)) && !flying) { int w = wpn_swap(1); (void)w; }       // D-pad right: other right-hand weapon
         if ((pressed & (g_lefty ? SCE_CTRL_RIGHT : SCE_CTRL_LEFT)) && !flying) { int w = wpn_swap(0); (void)w; }         // D-pad left: other left-hand weapon
@@ -18024,6 +19007,72 @@ int main(void) {
                 snprintf(g_te_txt, sizeof g_te_txt, "TEXTURE %d OF %d  %s  %s  PIECE %d  AT %.1f %.1f %.1f\nTRI PICK  < > FLICK  UP COPY  O PASTE  SQ SCOPE  DOWN UNDO  L1+R1 + X/TRI DELETE", at_, g_te_nl, g_te_scope ? "ALL OF THIS MODEL" : "THIS PIECE", cur_ == DEL_TEX ? "DELETED" : (cur_ >= 0 && cur_ < (int)nTex && texNm) ? texNm[cur_] : "NO TEXTURE", g_te_inst, insts[g_te_inst].m[12], insts[g_te_inst].m[13], insts[g_te_inst].m[14]); }
             else snprintf(g_te_txt, sizeof g_te_txt, "TEXTURE EDITOR  AIM AND PRESS TRIANGLE TO PICK  SQUARE: %s", g_te_scope ? "ALL OF THIS MODEL" : "THIS PIECE");
         } else g_te_txt[0] = 0;
+        if ((g_oe_on || g_ep_on) && !flying) { g_oe_on = g_ep_on = 0; if (g_oe_sel >= 0) { int k_ = oe_find(g_oe_sel); if (k_ >= 0) { oe_commit(k_, 1); oe_save(cur_map); } g_oe_sel = -1; batch_free(); } }
+        g_oe_txt[0] = 0;
+        if (g_oe_on && flying && !g_inv_open) {      /* obj_editor: TRIANGLE picks the object in the middle of the screen; hold CIRCLE + stick to move it (L1 / R1 down / up), SQUARE: move / turn */
+            int chord_ = (pad.buttons & SCE_CTRL_LTRIGGER) && (pad.buttons & SCE_CTRL_RTRIGGER);
+            float hl_ = sqrtf(fx * fx + fy * fy); if (hl_ < 1e-3f) hl_ = 1.0f;
+            int sk_ = g_oe_sel >= 0 ? oe_find(g_oe_sel) : -1;
+            if ((pressed & SCE_CTRL_TRIANGLE) && !chord_) { int pi_, pp_;
+                if (!ts_pick(fly_x, fly_y, fly_z, fx, fy, fz, &pi_, &pp_)) say("NOTHING THERE");
+                else if (pi_ != g_oe_sel && instDyn && instDyn[pi_] == 1) say("THAT ONE MOVES BY ITSELF (DOOR / LIFT): NOT EDITABLE");
+                else if (pi_ != g_oe_sel) { if (sk_ >= 0) { oe_commit(sk_, 1); oe_save(cur_map); } int k_ = oe_find(pi_); if (k_ < 0) k_ = oe_entry(pi_);
+                    if (k_ < 0) say("TOO MANY EDITED OBJECTS"); else { g_oe_sel = pi_; sk_ = k_; batch_free(); { char t_[100]; snprintf(t_, sizeof t_, "objedit: picked piece %d at %.2f %.2f %.2f", pi_, g_oe[k_].p[0], g_oe[k_].p[1], g_oe[k_].p[2]); maplog("%s%s", t_, ""); } } } }
+            if (pressed & SCE_CTRL_SQUARE) g_oe_mode ^= 1;
+            if (sk_ >= 0) { ObjEd *e_ = &g_oe[sk_];
+                if (pad.buttons & SCE_CTRL_CIRCLE) {      /* move / turn (only drawn while held; its collision follows when you let go) */
+                    pe_edit = 1; float sp_ = ((pad.buttons & SCE_CTRL_CROSS) ? 4.0f : 1.0f) * dt, p_[3] = { e_->p[0], e_->p[1], e_->p[2] }, yw_ = e_->yaw;
+                    if (g_oe_mode == 0) { p_[0] += (fx / hl_ * fwd + rx * str) * sp_ * 1.5f; p_[1] += (fy / hl_ * fwd + ry * str) * sp_ * 1.5f; p_[2] += (((pad.buttons & SCE_CTRL_RTRIGGER) ? 1.0f : 0.0f) - ((pad.buttons & SCE_CTRL_LTRIGGER) ? 1.0f : 0.0f)) * sp_; }
+                    else yw_ -= str * sp_ * 1.2f;
+                    oe_set(sk_, p_, yw_); fwd = 0.0f; str = 0.0f;
+                }
+                if (pressed & SCE_CTRL_UP) { oe_drop(sk_); oe_save(cur_map); say("SET ON THE FLOOR"); }
+                if (pressed & SCE_CTRL_RIGHT) {      /* a copy beside it, set on the floor and picked */
+                    const Drawable *d_ = &draws[insts[e_->inst].draw]; float w_ = d_->br * 1.6f + 0.3f; if (w_ > 6.0f) w_ = 6.0f;
+                    float p_[3] = { e_->p[0] + rx * w_, e_->p[1] + ry * w_, e_->p[2] }; oe_commit(sk_, 1);
+                    int j_ = oe_copy((uint32_t)e_->src < g_ninst0 ? e_->src : e_->inst, p_, e_->yaw, 1);
+                    if (j_ < 0) say("NO ROOM FOR MORE COPIES"); else { int k_ = oe_find(j_); g_oe_sel = j_; if (k_ >= 0) oe_drop(k_); oe_save(cur_map); batch_free(); say("COPIED"); } }
+                if (pressed & SCE_CTRL_LEFT) { oe_commit(sk_, 1); oe_save(cur_map); g_oe_sel = -1; batch_free(); say("DONE"); }
+                else if (pressed & SCE_CTRL_DOWN) {      /* back to how the map had it (a copy: taken away) */
+                    if (e_->k == 'C') { oe_delete(e_->inst); g_oe_sel = -1; say("COPY TAKEN AWAY"); }
+                    else { float o_[3] = { e_->o[0], e_->o[1], e_->o[2] }; oe_set(sk_, o_, 0.0f); oe_commit(sk_, 1); say("PUT BACK"); }
+                    oe_save(cur_map); batch_free(); }
+                else if (chord_ && (pressed & SCE_CTRL_CROSS)) { oe_delete(e_->inst); oe_col_rebuild(); g_oe_sel = -1; oe_save(cur_map); batch_free(); say("DELETED  (DOWN WITH NOTHING PICKED BRINGS IT BACK)"); }
+            } else if ((pressed & SCE_CTRL_DOWN) && g_oe_lastdel >= 0 && g_oe_lastdel < g_noe && g_oe[g_oe_lastdel].k == 'D') { oe_undelete(g_oe_lastdel); g_oe_lastdel = -1; oe_save(cur_map); batch_free(); say("BROUGHT BACK"); }
+            { static int oe_was_ = 0; if (oe_was_ && !pe_edit && sk_ >= 0 && sk_ < g_noe) { oe_commit(sk_, 1); oe_save(cur_map); } oe_was_ = pe_edit; }
+            if (g_oe_sel >= 0 && (sk_ = oe_find(g_oe_sel)) >= 0) { const ObjEd *e_ = &g_oe[sk_]; glow_add_c(e_->p[0], e_->p[1], e_->p[2] + 0.6f, 0.9f, 1);
+                snprintf(g_oe_txt, sizeof g_oe_txt, "OBJECT %d%s  %s  AT %.1f %.1f %.1f  TURN %d\nHOLD O + STICK %s  SQ MOVE/TURN  UP FLOOR  RIGHT COPY  DOWN PUT BACK  LEFT DONE  L1+R1+X DELETE", e_->inst, e_->k == 'C' ? " (COPY)" : "", g_oe_mode ? "TURN" : "MOVE", e_->p[0], e_->p[1], e_->p[2], (int)lroundf(e_->yaw * 57.2958f), g_oe_mode ? "TURNS IT" : "MOVES IT  L1 / R1 DOWN / UP"); }
+            else snprintf(g_oe_txt, sizeof g_oe_txt, "OBJECT EDITOR  AIM AT AN OBJECT AND PRESS TRIANGLE%s", g_oe_lastdel >= 0 ? "\nDOWN BRINGS BACK THE LAST ONE DELETED" : "");
+        }
+        if (g_ep_on && flying && !g_inv_open) {      /* enemy_placer: TRIANGLE puts a creature where you aim; D-pad left / right picks the kind; SQUARE picks the next placed one; hold CIRCLE + stick to move it, L1 / R1 to turn it; DOWN removes it */
+            float hl_ = sqrtf(fx * fx + fy * fy); if (hl_ < 1e-3f) hl_ = 1.0f; int chg_ = 0;
+            if (pressed & SCE_CTRL_RIGHT) g_ep_kind = (g_ep_kind + 1) % EP_NK;
+            if (pressed & SCE_CTRL_LEFT) g_ep_kind = (g_ep_kind + EP_NK - 1) % EP_NK;
+            if ((pressed & SCE_CTRL_TRIANGLE) && g_nep < EP_MAX) {
+                float o_[3] = { fly_x, fly_y, fly_z }, d_[3] = { fx, fy, fz }, t_ = 0.0f, gz_ = 0.0f, px_, py_, pz_;
+                if (cw_raycast(&world, o_, d_, 40.0f, &t_)) { px_ = fly_x + fx * t_ - fx / hl_ * 0.4f; py_ = fly_y + fy * t_ - fy / hl_ * 0.4f; pz_ = fly_z + fz * t_ + 0.5f; }
+                else { px_ = fly_x + fx / hl_ * 4.0f; py_ = fly_y + fy / hl_ * 4.0f; pz_ = fly_z; }
+                if (!cw_floor(&world, px_, py_, pz_ + 0.5f, &gz_)) say("NO FLOOR THERE");
+                else { EnPl *e_ = &g_ep[g_nep]; e_->type = EP_CODE[g_ep_kind]; e_->x = px_; e_->y = py_; e_->z = gz_; e_->yaw = atan2f(fly_y - py_, fly_x - px_); g_ep_sel = g_nep++; chg_ = 1; say("PLACED"); }
+            }
+            if ((pressed & SCE_CTRL_SQUARE) && g_nep > 0) g_ep_sel = (g_ep_sel + 1) % g_nep;
+            if (g_ep_sel >= g_nep) g_ep_sel = g_nep - 1;
+            if (g_ep_sel >= 0) { EnPl *e_ = &g_ep[g_ep_sel];
+                if (pad.buttons & SCE_CTRL_CIRCLE) {
+                    pe_edit = 1; float sp_ = ((pad.buttons & SCE_CTRL_CROSS) ? 6.0f : 2.0f) * dt, gz_;
+                    float nx_ = e_->x + (fx / hl_ * fwd + rx * str) * sp_, ny_ = e_->y + (fy / hl_ * fwd + ry * str) * sp_;
+                    if (cw_floor(&world, nx_, ny_, e_->z + 1.2f, &gz_) && fabsf(gz_ - e_->z) < 1.5f) { e_->x = nx_; e_->y = ny_; e_->z = gz_; }
+                    e_->yaw += (((pad.buttons & SCE_CTRL_LTRIGGER) ? 1.0f : 0.0f) - ((pad.buttons & SCE_CTRL_RTRIGGER) ? 1.0f : 0.0f)) * 2.0f * dt; fwd = 0.0f; str = 0.0f;
+                }
+                if (pressed & SCE_CTRL_DOWN) { for (int i = g_ep_sel; i + 1 < g_nep; i++) g_ep[i] = g_ep[i + 1]; g_nep--; if (g_ep_sel >= g_nep) g_ep_sel = g_nep - 1; chg_ = 1; say("REMOVED"); }
+            }
+            { static int ep_was_ = 0; if (ep_was_ && !pe_edit) chg_ = 1; ep_was_ = pe_edit; }
+            if (pressed & SCE_CTRL_UP) chg_ = 1;
+            if (chg_) { ep_save(); setup_enemies(); }      /* they stand there straight away */
+            for (int i = 0; i < g_nep; i++) glow_add_c(g_ep[i].x, g_ep[i].y, g_ep[i].z + (i == g_ep_sel ? 2.4f : 0.3f), i == g_ep_sel ? 1.0f : 0.5f, 1);
+            if (g_ep_sel >= 0) { const EnPl *e_ = &g_ep[g_ep_sel]; snprintf(g_oe_txt, sizeof g_oe_txt, "CREATURE %d/%d  %s  AT %.1f %.1f %.1f  NEXT: %s\nTRI PLACE  < > KIND  SQ NEXT ONE  HOLD O + STICK MOVE  O + L1/R1 TURN  DOWN REMOVE  UP RESPAWN", g_ep_sel + 1, g_nep, ep_name(e_->type), e_->x, e_->y, e_->z, EP_NAME[g_ep_kind]); }
+            else snprintf(g_oe_txt, sizeof g_oe_txt, "ENEMY PLACER  %s%s\nAIM AT THE FLOOR AND PRESS TRIANGLE   < > CHANGES THE KIND", EP_NAME[g_ep_kind], en_have[EP_CODE[g_ep_kind] == 3 ? 0 : EP_CODE[g_ep_kind]] ? "" : "  (NOT LOADED)");
+        }
         if (flying) {
             float speed = (pad.buttons & SCE_CTRL_CROSS) ? 12.0f : 4.0f;
             fly_x += (fx * fwd + rx * str) * speed * dt;
@@ -18088,6 +19137,10 @@ int main(void) {
             }
             // --- flamesprayer: hold L1 to spray; one bullet when it starts, then one every 0.6 s
             if (flame_on && (!(pad.buttons & SCE_CTRL_LTRIGGER) || wpn_l() != 8 || attack_t >= 0.0f || dodge_t >= 0.0f || hurt_t >= 0.0f || heal_t >= 0.0f || visc_t >= 0.0f || pstag_t >= 0.0f || ix_t >= 0.0f || lad_i >= 0 || g_hide_wpn || !hunter_ok)) { flame_on = 0; snd_play(S_HOLSTER, 0.7f); }
+            if (hunter_ok && wpn_l() == 9 && g_trch_anim >= 0 && (pressed & SCE_CTRL_LTRIGGER) && !busy && attack_t < 0.0f && xform_t < 0.0f && !g_hide_wpn && !(w2h_open_) && stam >= COST_ATTACK) {      /* torch_swing: L1 with the torch: a slow swing of the flame (70 % of a cleaver blow, from the torch hand), that drives beasts back */
+                atk_anim = g_trch_anim; atk_rev = 0; attack_dur = H.anim[atk_anim].nf / H.anim[atk_anim].fps / 0.8f; atk_mult = 0.7f / (wpn_rmult() > 0.01f ? wpn_rmult() : 1.0f);
+                snd_play(S_SWING, 0.8f); attack_t = 0.0f; g_pl_atk_go++; swing_hit = 0; stam -= COST_ATTACK; stam_delay = STAM_DELAY; atk_vx = atk_vy = 0.0f; busy = 1; if (locked) face = lock_ang; a_prev = a_cur; t_prev = t_cur; a_cur = atk_anim; t_cur = 0.0f; blend = 1.0f; blend_len = 0.10f;
+            }
             if (!flame_on && hunter_ok && wpn_l() == 8 && (pressed & SCE_CTRL_LTRIGGER) && !busy && xform_t < 0.0f && !(w2h_open_)) {
                 if (bullets + g_bxtra >= 1) { flame_on = 1; flame_clk = 0.0f; flame_hit_t = 0.0f; BUL_SPEND(1); snd_play(g_snd_nv[S_W_FLAME_START] ? S_W_FLAME_START : S_GUN_DRAW, 0.8f); busy = 1; if (locked) face = lock_ang; }
                 else snd_play(S_GUN_EMPTY, 0.9f);
@@ -18195,6 +19248,8 @@ int main(void) {
                             g_inv[hm_].n--; g_echoes = 0; g_echo_gain = 0; g_echo_gain_t = 0.0f; if (!g_lamp_set) { g_lamp_set = 1; snprintf(g_lamp_map, sizeof g_lamp_map, "%s", cur_map); g_lamp_x = pl.x; g_lamp_y = pl.y; g_lamp_z = pl.z; }      // (no lantern lit yet: the mark leaves a way back, or the Dream would be a trap)
                             snprintf(pend_map, sizeof pend_map, "huntersdream"); pend_ld[0] = 0; pend_lamp = 0; fade_st = 1; g_dream_seen = 1; busy = 1;
                             say("YOU AWAKE AFRESH"); snd_play(S_W_TONI_BREAK, 1.0f); save_write(0); maplog("hunters mark used%s%s", "", ""); }
+                        else if (hm_ >= 0 && fade_st == 0 && (!strcasecmp(cur_map, "huntersdream") || !strcasecmp(cur_map, "huntersworkshop"))) {      /* hm_dream: in the Dream (or the Workshop) the mark takes you back to where you wake in the Dream; nothing is used up and your echoes stay */
+                            snprintf(pend_map, sizeof pend_map, "huntersdream"); pend_ld[0] = 0; pend_lamp = 0; fade_st = 1; busy = 1; snd_play(S_W_TONI_BREAK, 0.8f); maplog("hunters mark: back to the Dream's waking spot%s%s", "", ""); }
                         else snd_play(S_UIBAD, 0.8f);
                     }
                     else if (g_quick[g_quick_sel][0] && ci_has(g_quick[g_quick_sel], "blacksky")) {      // blacksky eye: reusable, costs one bullet
@@ -18212,6 +19267,7 @@ int main(void) {
                         if (mi_ >= 0) { int eff_ = boss_musicbox(); (void)eff_;
                             if (g_snd_nv[S_MUSICBOX]) { const int16_t *md_ = g_snd[S_MUSICBOX][0].d; for (int vq_ = AMB_VOICES; vq_ < NVOICE; vq_++) if (g_vo[vq_].on && g_vo[vq_].d == md_) g_vo[vq_].on = 0; snd_play_lr(S_MUSICBOX, 0.6f, 0.6f, 1.0f); }
                             else snd_play(S_LANTERN, 0.8f);
+                            if (a_mbox >= 0 && heal_t < 0.0f) { a_heal = a_mbox; heal_dur = H.anim[a_mbox].nf / H.anim[a_mbox].fps; if (heal_dur > 4.0f) heal_dur = 4.0f; if (heal_dur < 0.5f) heal_dur = 0.5f; heal_t = 0.0f; heal_done = 1; heal_toni = 0; busy = 1; if (lock_idx < 0) face = atan2f(g_camfy, g_camfx); }      /* mbox_anim: the pose plays once (heal_done = 1 so it heals nothing) */
                             maplog("music box used%s%s", eff_ ? " (stagger)" : "", ""); }
                         else snd_play(S_UIBAD, 0.8f);
                     }
@@ -18235,7 +19291,7 @@ int main(void) {
             if (g_rl_drop || g_rl_dt > 0.0f) {      /* rom_drop: you fall from the sky with the lantern, take no harm, lie where you land and get up; then the fight is on */
                 if (g_rl_drop == 1) { g_rl_dt += dt; glow_add_c(pl.x, pl.y, pl.z + 1.5f, 2.4f, 0); if (g_rl_dt > 0.0f) { g_rl_drop = 0; g_rl_dt = 3.0f; } }
                 if (g_rl_drop == 1 && pl.grounded && ix_t < 0.0f && hunter_ok) { int a_ = hunter_anim_find("HunterHurt_Land"); g_rl_drop = 2; g_rl_dt = 3.0f; if (a_ >= 0) { ix_door = -2; ix_sw = -1; ix_dsw = -1; ix_col = 0; ix_t = 0.0f; ix_trav = 0; ix_anim = a_; ix_dur = H.anim[a_].nf / H.anim[a_].fps; if (ix_dur < 0.8f) ix_dur = 0.8f; if (ix_dur > 3.5f) ix_dur = 3.5f; a_prev = a_cur; t_prev = t_cur; a_cur = a_; t_cur = 0.0f; blend = 1.0f; blend_len = 0.15f; busy = 1; snd_play(S_STEP, 1.0f); g_shake = 0.3f; } else g_rl_drop = 0; }
-                else if (g_rl_drop == 2 && ix_t < 0.0f && hunter_ok) { int a_ = hunter_anim_find("HunterHurt_GetUp"); g_rl_drop = 3; if (a_ >= 0) { ix_door = -2; ix_sw = -1; ix_dsw = -1; ix_col = 0; ix_t = 0.0f; ix_trav = 0; ix_anim = a_; ix_dur = H.anim[a_].nf / H.anim[a_].fps; if (ix_dur < 0.8f) ix_dur = 0.8f; if (ix_dur > 3.5f) ix_dur = 3.5f; a_prev = a_cur; t_prev = t_cur; a_cur = a_; t_cur = 0.0f; blend = 1.0f; blend_len = 0.15f; busy = 1; } else g_rl_drop = 0; }
+                else if (g_rl_drop == 2 && ix_t < 0.0f) g_rl_drop = 0;      /* (the landing is the last animation: no get-up) */
                 else if (g_rl_drop == 3 && ix_t < 0.0f) g_rl_drop = 0;
                 if (g_rl_drop != 1 && g_rl_dt > 0.0f) g_rl_dt -= dt;
             }
@@ -18252,26 +19308,27 @@ int main(void) {
                 int stk = (di >= 0 || li >= 0 || si >= 0 || ds >= 0 || ni >= 0 || wi >= 0 || bk) ? 0 : (!strcasecmp(cur_map, "huntersworkshop") && store_near_r(pl.x, pl.y, pl.z, 2.0f));      // item storage
                 g_prompt = di >= 0 || li >= 0 || si >= 0 || ds >= 0 || ni >= 0 || wi >= 0 || bk || stk;
                 { float nx_, ny_; if (sick2_note_pos(&nx_, &ny_)) {      /* sick2_note: a warm glow on the table; X reads its note, which opens the way to Byrgenwerth at the tombstone */
-                    glow_add_c(nx_, ny_, pl.z + 0.55f, 1.3f, 0);
+                    if (!fl_active()) glow_add_c(nx_, ny_, pl.z + 0.55f, 1.3f, 0);      /* (with the lanterns on, its lantern gives the glow) */
                     if (hypotf(nx_ - pl.x, ny_ - pl.y) < 1.7f) { g_prompt = 1;
                         if (pressed & SCE_CTRL_CROSS) { pressed &= ~SCE_CTRL_CROSS; g_dlg_cont = 0; g_dlg_n = 0; g_dlg_i = 0; g_dlg_who = -1; g_dlg_name = "A note"; memset(g_dlg_spk, 0, sizeof g_dlg_spk); g_win_x = nx_; g_win_y = ny_;
                             g_dlg[g_dlg_n++] = "You have seen things, have you not?";
                             for (int k_ = 0; k_ < g_dlg_n; k_++) g_dlg_snd[k_] = -1; g_dlg_open = 1;
-                            g_story |= 32; story_save(); say("BYRGENWERTH IS OPEN AT THE TOMBSTONE"); snd_play(S_PICKUP, 1.0f); maplog("story: the other sickroom's note is read%s%s", "", ""); } } } }
+                            if (!(g_story & 32)) { g_story |= 32; story_save(); say("BYRGENWERTH IS OPEN AT THE TOMBSTONE"); snd_play(S_PICKUP, 1.0f); maplog("story: the other sickroom's note is read%s%s", "", ""); } } } } }
                 { float nx_, ny_; if (chapel_note_pos(&nx_, &ny_)) {      /* chapel_note: a hunter's note by the lantern; reading it opens the way to Moonside Lake */
-                    glow_add_c(nx_, ny_, pl.z + 0.25f, 0.9f, 0);
+                    if (!fl_active()) glow_add_c(nx_, ny_, pl.z + 0.25f, 0.9f, 0);      /* (with the lanterns on, its lantern on the table gives the glow) */
                     if (hypotf(nx_ - pl.x, ny_ - pl.y) < 1.7f) { g_prompt = 1;
                         if (pressed & SCE_CTRL_CROSS) { pressed &= ~SCE_CTRL_CROSS; g_dlg_cont = 0; g_dlg_n = 0; g_dlg_i = 0; g_dlg_who = -1; g_dlg_name = "A hunter's note"; memset(g_dlg_spk, 0, sizeof g_dlg_spk); g_win_x = nx_; g_win_y = ny_;
                             g_dlg[g_dlg_n++] = "To whoever carries the badge of the lost hunters,";
                             g_dlg[g_dlg_n++] = "Beyond the dream there is a lake under a white sky, and it hides what the moon is hiding.";
                             for (int k_ = 0; k_ < g_dlg_n; k_++) g_dlg_snd[k_] = -1; g_dlg_open = 1;
-                            g_story |= 2; story_save(); say("MOONSIDE LAKE IS OPEN. THE MESSENGERS SELL THE MOONLIGHT SWORD."); snd_play(S_PICKUP, 1.0f); maplog("story: the chapel note is read%s%s", "", ""); } } } }
+                            if (!(g_story & 2)) { g_story |= 2; story_save(); say("MOONSIDE LAKE IS OPEN. THE MESSENGERS SELL THE MOONLIGHT SWORD."); snd_play(S_PICKUP, 1.0f); maplog("story: the chapel note is read%s%s", "", ""); } } } } }
                 if (!strcasecmp(cur_map, "huntersworkshop")) {      /* ws_note: a note that stays in the Workshop for good (never used up, no story flag): at the lit spot by the archway; ws_note.txt = "x y" moves it */
-                    static float wx_ = 21.6f, wy_ = 18.6f; static int wl_ = 0; if (!wl_) { wl_ = 1; FILE *wf_ = fopen("ux0:data/bbpsx/ws_note.txt", "r"); if (wf_) { float a_, b_; if (fscanf(wf_, "%f %f", &a_, &b_) == 2) { wx_ = a_; wy_ = b_; } fclose(wf_); } }
-                    glow_add_c(wx_, wy_, pl.z + 0.4f, 0.9f, 0);
+                    static float wx_ = 21.686f, wy_ = -18.582f, wz_ = 4.6f; static int wl_ = 0, rd_ = 0; if (!wl_) { wl_ = 1; FILE *wf_ = fopen("ux0:data/bbpsx/ws_note.txt", "r"); if (wf_) { float a_, b_; if (fscanf(wf_, "%f %f", &a_, &b_) == 2) { wx_ = a_; wy_ = b_; } fclose(wf_); } }
+                    glow_add_c(21.6f, 18.6f, pl.z + 0.4f, 0.9f, 0);      /* (the light stays where it always was; only the note moved) */
+                    if (hypotf(wx_ - pl.x, wy_ - pl.y) >= 3.0f) rd_ = 0;      /* (walking away starts the reading count again) */
                     if (hypotf(wx_ - pl.x, wy_ - pl.y) < 1.7f) { g_prompt = 1;
                         if (pressed & SCE_CTRL_CROSS) { pressed &= ~SCE_CTRL_CROSS; g_dlg_cont = 0; g_dlg_n = 0; g_dlg_i = 0; g_dlg_who = -1; g_dlg_name = "A note"; memset(g_dlg_spk, 0, sizeof g_dlg_spk); g_win_x = wx_; g_win_y = wy_;
-                            g_dlg[g_dlg_n++] = "You are not the first hunter who wanted to give up.";
+                            rd_++; g_dlg[g_dlg_n++] = ((g_story & 4) && rd_ >= 2) ? "Return to where it all started." : "You are not the first hunter who wanted to give up.";      /* after Rom's death, reading it again straight away shows the second note (Rom's death resets with each new game plus, so every cycle starts with the single note) */
                             for (int k_ = 0; k_ < g_dlg_n; k_++) g_dlg_snd[k_] = -1; g_dlg_open = 1; snd_play(S_PICKUP, 1.0f); } } }
                 if ((pressed & SCE_CTRL_CROSS) && stk) { g_store_ui = 1; g_store_sel = 0; g_lamp_i = -1; face = atan2f(g_store_pt[1] - pl.y, g_store_pt[0] - pl.x); snd_play(S_LANTERN, 0.6f); } else
                 if ((pressed & SCE_CTRL_CROSS) && bk) { face = atan2f((fabsf(pl.y - BENCH_Y) < fabsf(pl.y + BENCH_Y) ? BENCH_Y : -BENCH_Y) - pl.y, BENCH_X - pl.x); g_up_ui = 2; g_up_sel = 0; g_up_who = -1; snd_play(S_LANTERN, 0.6f); } else
@@ -18426,7 +19483,7 @@ int main(void) {
                         int old_d = EN.a_death; float vd = VISC_DMG * (1.0f + g_kb);      // doll_level: skill raises visceral damage
                         
                         if (EN.type == 5) { if (g_were_vdeath >= 0) EN.a_death = g_were_vdeath; if (EN.hp_max * 0.55f > vd) vd = EN.hp_max * 0.55f; }      // the werewolf takes a heavy visceral
-                        enemy_hurt(EN.type == 4 ? BOSS_VISC_DMG : vd);
+                        g_visc_kill = 1; enemy_hurt(EN.type == 4 ? BOSS_VISC_DMG : vd); g_visc_kill = 0;
                         if (EN.type == 5) { if (EN.state != E_DEAD) EN.a_death = old_d; if (EN.state != E_DEAD && g_were_vsurv >= 0) { EN.stagger = 1; EN.st = 0.0f; EN.sdur = en_len(g_were_vsurv) + 0.2f; en_play(g_were_vsurv, 0.1f, 1); } }
                     }
                     if (EN.type == 4) boss_visc(); EN.visc_used = 1; rally_ping(rally); hp += rally * 0.6f; rally = 0.0f; if (hp > HP_MAX) hp = HP_MAX; g_flash = 1.0f; blood_visc(&EN, pl.x, pl.y);
@@ -18577,7 +19634,8 @@ int main(void) {
             for (int i = 0; i < nLamps && dead_t < 0.0f && !flying; i++) {      // press X at a lantern to rest: refill, bring the enemies back, make it your respawn point
                 if (!lamp_gone(i) && !(rom_map() && BS.fight && BS.idx >= 0 && BS.idx < n_en && ENS[BS.idx].state != E_DEAD) && pt_dist(pl.x, pl.y, lamps_[i].x, lamps_[i].y) < 1.6f && fabsf(pl.z - lamps_[i].z) < 1.8f) {      // rom_lamp: the Byrgenwerth lantern works only while the Amygdala has not noticed you
                     g_prompt_x = 1;
-                    if ((pressed & SCE_CTRL_CROSS) && !g_lamp_ui && !g_lamp_go) { g_lamp_light = !lamp_lit(i); g_lamp_ui = 1; g_lamp_sel = 0; g_lamp_i = i; g_lamp_dream = !strcasecmp(cur_map, "huntersdream"); store_near_r(0, 0, 0, 0); g_lamp_ws = !strcasecmp(cur_map, "huntersworkshop") && !g_store_set; snd_play(S_LANTERN, 0.5f); }      // (until a spot is chosen for the storage it is reached from this menu)
+                    if ((pressed & SCE_CTRL_CROSS) && !g_lamp_ui && !g_lamp_go && fight_lamp_off() && !strcasecmp(cur_map, "gascoignearena")) lamp_off_pop();
+                    else if ((pressed & SCE_CTRL_CROSS) && !g_lamp_ui && !g_lamp_go) { g_lamp_light = !lamp_lit(i); g_lamp_ui = 1; g_lamp_sel = 0; g_lamp_i = i; g_lamp_dream = !strcasecmp(cur_map, "huntersdream"); store_near_r(0, 0, 0, 0); g_lamp_ws = !strcasecmp(cur_map, "huntersworkshop") && !g_store_set; snd_play(S_LANTERN, 0.5f); }      // (until a spot is chosen for the storage it is reached from this menu)
                     if (g_lamp_go && g_lamp_i == i) {
                         int go_ = g_lamp_go; g_lamp_go = 0;
                         int in_dream = !strcasecmp(cur_map, "huntersdream");
@@ -18738,6 +19796,7 @@ int main(void) {
             g_pl_pend[0] += g_pl_pull[0]; g_pl_pend[1] += g_pl_pull[1]; g_pl_pull[0] = g_pl_pull[1] = 0.0f;
             if (g_pl_pend[0] != 0.0f || g_pl_pend[1] != 0.0f) { float k_ = dt * 7.0f; if (k_ > 1.0f) k_ = 1.0f; float sx_ = g_pl_pend[0] * k_, sy_ = g_pl_pend[1] * k_; g_pl_pend[0] -= sx_; g_pl_pend[1] -= sy_; if (fabsf(g_pl_pend[0]) + fabsf(g_pl_pend[1]) < 0.003f) g_pl_pend[0] = g_pl_pend[1] = 0.0f; if (lad_i < 0 && hp > 0.0f) { float ox_ = pl.x, oy_ = pl.y; pl_update(&world, &pl, sx_, sy_, dt); g_cam_lag[0] -= (pl.x - ox_) * 0.8f; g_cam_lag[1] -= (pl.y - oy_) * 0.8f; } else g_pl_pend[0] = g_pl_pend[1] = 0.0f; }      /* gh_redo: dragged / shoved by Gehrman */
             if (lad_i < 0) pl_update(&world, &pl, mx * speed * dt, my * speed * dt, dt);
+            fl_table_push(&pl);      /* chapel_table */
             {   // fall damage: from the speed he was falling at when he lands (a drop of more than FALL_SAFE metres hurts)
                 float jx_ = pl.x - fall_px, jy_ = pl.y - fall_py;
                 if (jx_ * jx_ + jy_ * jy_ > 2.25f || pl.z - fall_pz > 1.0f || dead_t >= 0.0f || hp <= 0.0f || flying) { fall_air = 0; fall_vz = 0.0f; }      // teleported (respawn, lamp, map): not a fall
@@ -18957,6 +20016,7 @@ int main(void) {
                 boss_wall(&pl);
                 int invuln = hurt_t >= 0.0f || visc_t >= 0.0f || ix_t >= 0.0f || (dodge_t >= 0.0f && dodge_t < dodge_dur * 0.65f);      // ix_t: opening a door / pulling a switch plays out in full, nothing can interrupt it
                 if (spin_on && attack_t >= 0.0f && a_2hspin >= 0) { int rots_ = (int)(attack_dur / 0.6f + 0.5f); if (rots_ < 1) rots_ = 1; int seg_ = (int)(attack_t / attack_dur * rots_); if (seg_ >= rots_) seg_ = rots_ - 1; if (seg_ != spin_seg) { spin_seg = seg_; memset(spin_hit, 0, sizeof spin_hit); } }      /* spin_rot: the hunter's own spin animation turns several times: every turn hits again (about one per 0.6 s of the animation) */
+                g_hit_break = (atk_mult > 1.05f || spin_on) ? 1 : 0;      /* guard_break: charged, heavy, spin and mid-swing transform attacks (atk_mult above 1) knock a board aside */
                 for (int i = 0; i < NUM_ENEMIES; i++) {
                     ECUR = &ENS[i];
                     if (spin_on && attack_t >= 0.0f && !spin_hit[i] && EN.state != E_DEAD) {          // the axe's spin: everything within reach all the way round
@@ -18974,10 +20034,10 @@ int main(void) {
                         float f = attack_t / attack_dur;
                         if (f > 0.2f && f < 0.75f) {
                             float A[3], B[3];
-                            int fist_ = (wpn_r() < 0 || wpn_r() == 3); int fist_hit = 0;
+                            int trch_ = g_trch_anim >= 0 && atk_anim == g_trch_anim, fist_ = (wpn_r() < 0 || wpn_r() == 3 || trch_); int fist_hit = 0;      /* (torch_swing: the torch hits like a fist, in front of you) */
                             if (fist_) { float ex_ = EN.p.x - pl.x, ey_ = EN.p.y - pl.y, dd_ = sqrtf(ex_ * ex_ + ey_ * ey_); fist_hit = dd_ < 1.5f + EN.hrad && fabsf(wrap_pi(atan2f(ey_, ex_) - face)) < 1.0f && EN.p.z + EN.zhi > pl.z - 0.2f && EN.p.z + EN.zlo < pl.z + 2.0f; }
                             else char_blade(&HUNT, pl.x, pl.y, pl.z, face, A, B);
-                            if (fist_ ? fist_hit : (blade_hits_h(A, B, EN.p.x, EN.p.y, EN.p.z, EN.hrad, EN.zlo, EN.zhi) || blade_hits_lockpts(A, B, i) || moon_blade_hit(A, B))) { swing_hit = 1; last_hit = i; if (!fist_) { g_lb_pt[0] = A[0] * 0.3f + B[0] * 0.7f; g_lb_pt[1] = A[1] * 0.3f + B[1] * 0.7f; g_lb_pt[2] = A[2] * 0.3f + B[2] * 0.7f; g_lb_pt_ok = 1; } /* limb_break: where the blade was */ enemy_hurt((cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult); paper_bonus((cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult); if (atk_mult > 1.2f) { g_shake = 0.3f; if (EN.type != 4 && !EN_NPC(EN.type) && EN.state != E_DEAD && EN.hp > 0.0f && fabsf(wrap_pi(EN.face - atan2f(pl.y - EN.p.y, pl.x - EN.p.x))) > 2.0f) { enemy_stagger(); snd_play(S_PARRY, 0.7f); g_shake = 0.4f; } } { float g_ = (cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult * RALLY_RATIO; if (g_ > rally) g_ = rally; hp += g_; rally -= g_; rally_ping_v(g_, 0.25f); /* quiet rally: hitting back wins health back */ } }
+                            if (fist_ ? fist_hit : (blade_hits_h(A, B, EN.p.x, EN.p.y, EN.p.z, EN.hrad, EN.zlo, EN.zhi) || blade_hits_lockpts(A, B, i) || moon_blade_hit(A, B))) { swing_hit = 1; last_hit = i; if (trch_) torch_hit_fx(); if (!fist_) { g_lb_pt[0] = A[0] * 0.3f + B[0] * 0.7f; g_lb_pt[1] = A[1] * 0.3f + B[1] * 0.7f; g_lb_pt[2] = A[2] * 0.3f + B[2] * 0.7f; g_lb_pt_ok = 1; } /* limb_break: where the blade was */ enemy_hurt((cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult); paper_bonus((cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult); if (atk_mult > 1.2f) { g_shake = 0.3f; if (EN.type != 4 && !EN_NPC(EN.type) && EN.state != E_DEAD && EN.hp > 0.0f && fabsf(wrap_pi(EN.face - atan2f(pl.y - EN.p.y, pl.x - EN.p.x))) > 2.0f) { enemy_stagger(); snd_play(S_PARRY, 0.7f); g_shake = 0.4f; } } { float g_ = (cl_open && (wpn_r_xform() || wpn_r() == 1) ? CLEAVER_DMG_OPEN : CLEAVER_DMG) * wpn_rmult() * atk_mult * RALLY_RATIO; if (g_ > rally) g_ = rally; hp += g_; rally -= g_; rally_ping_v(g_, 0.25f); /* quiet rally: hitting back wins health back */ } }
                         }
                     }
                     g_pl_windup = (attack_t >= 0.0f && attack_t < attack_dur * 0.85f);       // swinging only: he can't stagger you while you drink g_pl_stagged = pstag_t >= 0.0f;
@@ -19218,6 +20278,72 @@ int main(void) {
                     }
                 }
             }
+            if (fl_active()) {      /* floor_lamps: the lanterns under the Dream's and the Workshop's glow spots, drawn from the same fixed point as their glow; no_floorlamps.txt switches them off */
+                fl_prep(); GLuint ft_ = fl_tex();
+                if (!lampVbo) lamp_init();
+                glBindBuffer(GL_ARRAY_BUFFER, lampVbo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12);
+                glUniform2f(ps1.uvOffset, 0.0f, 0.0f); glUniform1f(ps1.affineAmt, 0.0f);
+                for (int k = 0; k < g_fl_n; k++) { if (fabsf(g_fl[k][0] - g_plx) + fabsf(g_fl[k][1] - g_ply) > 30.0f) continue;
+                    float lm_[16];
+                    { float ya_ = 0.6f + g_fl[k][0] * 1.7f + g_fl[k][1] * 2.3f, ca_ = cosf(ya_), sa_ = sinf(ya_); GLboolean cf_ = glIsEnabled(GL_CULL_FACE); glDisable(GL_CULL_FACE); glBindTexture(GL_TEXTURE_2D, ft_);      /* lamp_cross: two panels crossed at right angles and fixed in the world (they no longer turn with the camera), so the lantern has depth */
+                      lamp_matrix(lm_, g_fl[k][0], g_fl[k][1], g_fl[k][2] + 0.28f, 0.31f, 0.55f, ca_, sa_); mat_mul(wvp, pv, lm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6);
+                      lamp_matrix(lm_, g_fl[k][0], g_fl[k][1], g_fl[k][2] + 0.28f, 0.31f, 0.55f, -sa_, ca_); mat_mul(wvp, pv, lm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6);
+                      if (cf_) glEnable(GL_CULL_FACE); }
+                    if (gleamTex) { float gs_ = 0.50f + 0.10f * sinf(tsec * 2.5f + g_fl[k][0]); glBindTexture(GL_TEXTURE_2D, gleamTex); lamp_matrix(lm_, g_fl[k][0] - fx * 0.08f, g_fl[k][1] - fy * 0.08f, g_fl[k][2] + 0.31f, gs_, gs_, fx, fy); mat_mul(wvp, pv, lm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 6); }
+                }
+                {      /* lamp_box: a small dark grey base and lid on each lantern (a box each, turned with the panels; every face takes a different shade of the iron texture so the box reads as solid) */
+                    static GLuint bvbo_; if (!bvbo_) {      /* lamp_oct: an eight-sided slab, 1 across, 0..1 high: top light, bottom dark, the eight sides in two alternating shades */
+                        static float v_[96 * 5]; int n_ = 0;
+                        for (int i_ = 0; i_ < 8; i_++) { float a0_ = 0.3927f + 0.7854f * (float)i_, a1_ = a0_ + 0.7854f, r_ = 0.5f / cosf(0.3927f);      /* 1 across the flats */
+                            float x0_ = cosf(a0_) * r_, y0_ = sinf(a0_) * r_, x1_ = cosf(a1_) * r_, y1_ = sinf(a1_) * r_, su_ = 0.25f, sv_ = (i_ & 1) ? 0.75f : 0.25f;
+                            const float Q_[6][3] = { { x0_, y0_, 0 }, { x1_, y1_, 0 }, { x1_, y1_, 1 }, { x0_, y0_, 0 }, { x1_, y1_, 1 }, { x0_, y0_, 1 } };
+                            for (int t_ = 0; t_ < 6; t_++) { float *o_ = v_ + n_ * 5; o_[0] = Q_[t_][0]; o_[1] = Q_[t_][1]; o_[2] = Q_[t_][2]; o_[3] = su_; o_[4] = sv_; n_++; }
+                            const float C_[6][3] = { { 0, 0, 1 }, { x0_, y0_, 1 }, { x1_, y1_, 1 }, { 0, 0, 0 }, { x1_, y1_, 0 }, { x0_, y0_, 0 } };
+                            for (int t_ = 0; t_ < 6; t_++) { float *o_ = v_ + n_ * 5; o_[0] = C_[t_][0]; o_[1] = C_[t_][1]; o_[2] = C_[t_][2]; o_[3] = 0.75f; o_[4] = t_ < 3 ? 0.25f : 0.75f; n_++; } }
+                        glGenBuffers(1, &bvbo_); glBindBuffer(GL_ARRAY_BUFFER, bvbo_); glBufferData(GL_ARRAY_BUFFER, sizeof v_, v_, GL_STATIC_DRAW); }
+                    GLboolean cf_ = glIsEnabled(GL_CULL_FACE); glDisable(GL_CULL_FACE);
+                    glBindBuffer(GL_ARRAY_BUFFER, bvbo_); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12); glBindTexture(GL_TEXTURE_2D, lampPostTex);
+                    for (int k = 0; k < g_fl_n; k++) { if (fabsf(g_fl[k][0] - g_plx) + fabsf(g_fl[k][1] - g_ply) > 30.0f) continue;
+                        float ya_ = 0.6f + g_fl[k][0] * 1.7f + g_fl[k][1] * 2.3f, ca_ = cosf(ya_), sa_ = sinf(ya_);
+                        for (int b_ = 0; b_ < 2; b_++) { float w_ = b_ ? 0.30f : 0.34f, h_ = b_ ? 0.05f : 0.06f, z_ = g_fl[k][2] + (b_ ? 0.53f : 0.0f), bm_[16];
+                            memset(bm_, 0, sizeof bm_); bm_[0] = ca_ * w_; bm_[1] = sa_ * w_; bm_[4] = -sa_ * w_; bm_[5] = ca_ * w_; bm_[10] = h_; bm_[12] = g_fl[k][0]; bm_[13] = g_fl[k][1]; bm_[14] = z_; bm_[15] = 1.0f;
+                            mat_mul(wvp, pv, bm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 96); }
+                        { float ux_ = ca_, uy_ = sa_, R_ = 0.12f, zc_ = g_fl[k][2] + 0.58f;      /* lamp_handle: a thin bail over the lid, in the plane of the first panel: five straight bars */
+                          static const float HP_[6][2] = { { 0.9239f, 0.0f }, { 0.9239f, 0.3827f }, { 0.3827f, 0.9239f }, { -0.3827f, 0.9239f }, { -0.9239f, 0.3827f }, { -0.9239f, 0.0f } };      /* handle_oct: the top half of an octagon (upright sides, two slopes, a flat top) so it matches the lantern */
+                          for (int sg_ = 0; sg_ < 5; sg_++) {
+                            float p0_[3] = { g_fl[k][0] + ux_ * HP_[sg_][0] * R_, g_fl[k][1] + uy_ * HP_[sg_][0] * R_, zc_ + HP_[sg_][1] * R_ }, p1_[3] = { g_fl[k][0] + ux_ * HP_[sg_ + 1][0] * R_, g_fl[k][1] + uy_ * HP_[sg_ + 1][0] * R_, zc_ + HP_[sg_ + 1][1] * R_ };
+                            float tx_ = p1_[0] - p0_[0], ty_ = p1_[1] - p0_[1], tz_ = p1_[2] - p0_[2], tl_ = sqrtf(tx_ * tx_ + ty_ * ty_ + tz_ * tz_); if (tl_ < 1e-4f) continue;
+                            float nx_ = tx_ / tl_, ny_ = ty_ / tl_, nz_ = tz_ / tl_, ax_ = -uy_, ay_ = ux_, az_ = 0.0f, bx_ = ny_ * az_ - nz_ * ay_, by_ = nz_ * ax_ - nx_ * az_, bz_ = nx_ * ay_ - ny_ * ax_, th_ = 0.022f, hm_[16];
+                            memset(hm_, 0, sizeof hm_); hm_[0] = ax_ * th_; hm_[1] = ay_ * th_; hm_[2] = az_ * th_; hm_[4] = bx_ * th_; hm_[5] = by_ * th_; hm_[6] = bz_ * th_; hm_[8] = tx_ * 1.08f; hm_[9] = ty_ * 1.08f; hm_[10] = tz_ * 1.08f; hm_[12] = p0_[0]; hm_[13] = p0_[1]; hm_[14] = p0_[2]; hm_[15] = 1.0f;
+                            mat_mul(wvp, pv, hm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 96); } } }
+                    if (g_tb_on && g_tbl_np > 0 && !strcasecmp(cur_map, "oedonchapel") && !strcmp(g_fl_map, cur_map)) {      /* sick_table: the sickroom's own table, turned so its long side runs the way the plain table's would */
+                        float ya_ = g_tb[3] - (g_tbl_e[0] >= g_tbl_e[1] ? 0.0f : 1.5708f), c_ = cosf(ya_), s_ = sinf(ya_), tm_[16]; memset(tm_, 0, sizeof tm_);
+                        tm_[0] = c_; tm_[1] = s_; tm_[4] = -s_; tm_[5] = c_; tm_[10] = 1.0f; tm_[12] = g_tb[0]; tm_[13] = g_tb[1]; tm_[14] = g_tb[2]; tm_[15] = 1.0f; mat_mul(wvp, pv, tm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp);
+                        for (int q_ = 0; q_ < g_tbl_np; q_++) { TblPart *T = &g_tblp[q_]; glBindTexture(GL_TEXTURE_2D, T->tex); glBindBuffer(GL_ARRAY_BUFFER, T->vbo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, T->ibo);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12); glDrawElements(GL_TRIANGLES, (GLsizei)T->ni, GL_UNSIGNED_SHORT, 0); }
+                        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                    }
+                    else if (g_tb_on && !strcasecmp(cur_map, "oedonchapel") && !strcmp(g_fl_map, cur_map)) {      /* chapel_table: a plain wooden table (top 0.9 x 0.6 m at 0.78 m, four legs), until a sickroom has given its table */
+                        static GLuint cvbo_, woodTex_; if (!cvbo_) {
+                            static const float U_[6][2] = { { 0.75f, 0.25f }, { 0.25f, 0.75f }, { 0.25f, 0.25f }, { 0.75f, 0.75f }, { 0.25f, 0.25f }, { 0.25f, 0.75f } };
+                            static const float P_[6][4][3] = { { {-0.5f,-0.5f,1}, {0.5f,-0.5f,1}, {0.5f,0.5f,1}, {-0.5f,0.5f,1} }, { {-0.5f,-0.5f,0}, {-0.5f,0.5f,0}, {0.5f,0.5f,0}, {0.5f,-0.5f,0} },
+                                { {-0.5f,-0.5f,0}, {0.5f,-0.5f,0}, {0.5f,-0.5f,1}, {-0.5f,-0.5f,1} }, { {0.5f,-0.5f,0}, {0.5f,0.5f,0}, {0.5f,0.5f,1}, {0.5f,-0.5f,1} },
+                                { {0.5f,0.5f,0}, {-0.5f,0.5f,0}, {-0.5f,0.5f,1}, {0.5f,0.5f,1} }, { {-0.5f,0.5f,0}, {-0.5f,-0.5f,0}, {-0.5f,-0.5f,1}, {-0.5f,0.5f,1} } };
+                            static float v_[36 * 5]; int n_ = 0; static const int T_[6] = { 0, 1, 2, 0, 2, 3 };
+                            for (int f_ = 0; f_ < 6; f_++) for (int t_ = 0; t_ < 6; t_++) { const float *q_ = P_[f_][T_[t_]]; float *o_ = v_ + n_ * 5; o_[0] = q_[0]; o_[1] = q_[1]; o_[2] = q_[2]; o_[3] = U_[f_][0]; o_[4] = U_[f_][1]; n_++; }
+                            glGenBuffers(1, &cvbo_); glBindBuffer(GL_ARRAY_BUFFER, cvbo_); glBufferData(GL_ARRAY_BUFFER, sizeof v_, v_, GL_STATIC_DRAW);
+                            static const uint8_t wp_[2 * 2 * 4] = { 74,50,32,255, 104,72,44,255, 62,42,27,255, 50,33,21,255 };      /* dark old wood: top lightest, underside darkest */
+                            glGenTextures(1, &woodTex_); glBindTexture(GL_TEXTURE_2D, woodTex_); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, wp_);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); }
+                        glBindBuffer(GL_ARRAY_BUFFER, cvbo_); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12); glBindTexture(GL_TEXTURE_2D, woodTex_);
+                        static const float TB_[5][6] = { { 0, 0, 0.74f, 0.90f, 0.60f, 0.05f }, { -0.39f, -0.24f, 0, 0.06f, 0.06f, 0.74f }, { 0.39f, -0.24f, 0, 0.06f, 0.06f, 0.74f }, { -0.39f, 0.24f, 0, 0.06f, 0.06f, 0.74f }, { 0.39f, 0.24f, 0, 0.06f, 0.06f, 0.74f } };      /* centre x, y, base z, size x, y, z */
+                        float tc_ = cosf(g_tb[3]), ts_ = sinf(g_tb[3]); for (int q_ = 0; q_ < 5; q_++) { float tm_[16]; memset(tm_, 0, sizeof tm_); tm_[0] = tc_ * TB_[q_][3]; tm_[1] = ts_ * TB_[q_][3]; tm_[4] = -ts_ * TB_[q_][4]; tm_[5] = tc_ * TB_[q_][4]; tm_[10] = TB_[q_][5]; tm_[12] = g_tb[0] + TB_[q_][0] * tc_ - TB_[q_][1] * ts_; tm_[13] = g_tb[1] + TB_[q_][0] * ts_ + TB_[q_][1] * tc_; tm_[14] = g_tb[2] + TB_[q_][2]; tm_[15] = 1.0f; mat_mul(wvp, pv, tm_); glUniformMatrix4fv(ps1.wvp, 1, GL_FALSE, wvp); glDrawArrays(GL_TRIANGLES, 0, 36); }
+                    }
+                    if (cf_) glEnable(GL_CULL_FACE);
+                    glBindBuffer(GL_ARRAY_BUFFER, lampVbo); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void *)0); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void *)12);
+                }
+            }
             if (BS.fog > 0.02f) { g_fogsheet_h = BOSS_WALL_H; boss_fog_draw(&ps1, pv, tsec); g_fogsheet_h = 3.4f; }                     // the boss's fog gate
             if (g_cb_fog > 0.02f) { g_fogsheet_h = g_cb_dh; fog_sheet_draw(&ps1, pv, tsec, g_cb_fog, CB_WALL_X, CB_WALL_Y, CB_WALL_HW, g_cb_z); g_fogsheet_h = 3.4f; }      // the Cleric Beast's fog gate
             if (g_gb_fog > 0.02f) { g_fogsheet_h = g_gb_dh; fog_sheet_draw(&ps1, pv, tsec, g_gb_fog, GB_WALL_X, GB_WALL_Y, g_gb_dhw, g_gb_z); g_fogsheet_h = 3.4f; }      // gilbert_fog
@@ -19235,6 +20361,7 @@ int main(void) {
             }
             g_camfx = fx; g_camfy = fy;
             blood_draw(&ps1, pv, fx, fy);
+            g_ob_n = 0; g_ob_rec = (g_ob_lvl > 0 && g_lowfb && !g_ob_bad);      /* object_blur: note every character drawn from here to the end of the character pass */
             if (hunter_ok && !g_mono) { draw_hunter_ps1(&ps1, pv, pl.x, pl.y, pl.z, face); stain_draw_model(&ps1, pv, pl.x, pl.y, pl.z, face, alpha_on ? 0.33f : -1.0f); }      // blood sticks to his model
             if (g_cfx_t > 0.0f) { g_cfx_t -= g_fire_dt; if (hunter_ok && dead_t < 0.0f && !g_hide_wpn) { float A_[3], B_[3]; char_blade(&HUNT, pl.x, pl.y, pl.z, face, A_, B_);
                 glow_add_w((A_[0] + B_[0]) * 0.5f, (A_[1] + B_[1]) * 0.5f, (A_[2] + B_[2]) * 0.5f, 1.5f, 2);
@@ -19247,11 +20374,12 @@ int main(void) {
                     if (g_paper_kind == 1) { fire_spawn_short(px_, py_, pz_, 0.22f); if (frand() < 0.4f) ember_spawn(px_, py_, pz_, 0.12f); if (sw_) glow_add_w(px_, py_, pz_, 1.2f, 0); }
                     else { spark_spawn(px_, py_, pz_, 0.2f); if (sw_) glow_add_w(px_, py_, pz_, 1.2f, 1); } } }
             { static int tl_w = -1; if (tl_w != wpn_l()) { HUNT.tipL = 0; tl_w = wpn_l(); } }
+            g_pl_torch = hunter_ok && dead_t < 0.0f && wpn_l() == 9 && lad_i < 0 && !g_hide_wpn;      /* torch_fear */
             if (hunter_ok && dead_t < 0.0f && wpn_l() == 9 && lad_i < 0 && !g_hide_wpn) { for (uint32_t si = 0; si < HUNT.nS; si++) if (HUNT.sec[si].flag == 25) { fire_char_emit(&HUNT, (int)si, 1, pl.x, pl.y, pl.z, face); break; } }      // the torch in his hand burns
             if (en_ok) for (int i = 0; i < NUM_ENEMIES; i++) { ECUR = &ENS[i]; CUR = &ENEMY; if (EN.type == 4 && i == BS.idx && BS.gone) { CUR = &HUNT; continue; } if (!(EN.type == 20 && EN.leave == 3) && !(EN.type == 23 && EN.leave == 0) && !(EN.type == 13 && EN.state == E_DEAD && EN.st > 2.3f && rl_map()) && !(g_cb_hide && cb_map() && EN.type == 4 && i == BS.idx) && (fabsf(EN.p.x - pl.x) + fabsf(EN.p.y - pl.y)) < FOG_END + 8.0f && (en_in_view(EN.p.x, EN.p.y, EN.p.z) || (fabsf(EN.p.x - pl.x) + fabsf(EN.p.y - pl.y)) < 6.0f)) draw_hunter_ps1_part(&ps1, pv, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off, (EN.type == 4 && i == BS.idx && BS.sub == SUB_DEAD) ? BS.vis : ((EN.type == 4 && i == BS.idx && g_rm_vis < 0.999f) ? g_rm_vis : (EN.type == 20 ? EN.lv_vis : ((EN.type == 13 && EN.state == E_DEAD && rl_map()) ? (EN.st < 1.0f ? 1.0f : (EN.st > 2.3f ? 0.0f : 1.0f - (EN.st - 1.0f) / 1.3f)) : 1.0f)))); if (EN.type == 4 && i == BS.idx && g_ast_n + g_ast_want > 0 && rom_map() && !moon_map() && !rl_map()) ast_draw(&ps1, pv, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off, alpha_on ? 0.33f : -1.0f); if (EN.type == 4 && i == BS.idx && gh_map() && g_gh_torch && EN.state != E_DEAD) { int bs_ = -1; uint32_t bc_ = 0; for (uint32_t si = 0; si < ENEMY.nS; si++) { const HSection *S_ = &ENEMY.sec[si]; if (S_->count > bc_ && S_->flag < 2 && ENEMY.vb[ENEMY.idx[S_->start] * 4 + 3] == 1) { bs_ = (int)si; bc_ = S_->count; } } if (bs_ >= 0) { g_fce_axe = 1; fire_char_emit(&ENEMY, bs_, 0, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off); g_fce_axe = 0; } }      // gh_axefire: from half health the head of his axe burns (the biggest piece of the axe that moves when it unfolds)
-                        if (EN.state != E_DEAD && EN.type == 10 && ENEMY.wsec_i >= 0) fire_char_emit(&ENEMY, ENEMY.wsec_i, 0, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off); else if (EN.state != E_DEAD && EN.type == 9) { for (uint32_t si = 0; si < ENEMY.nS; si++) if (ENEMY.sec[si].flag == 2) { fire_char_emit(&ENEMY, (int)si, 1, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off); break; } } CUR = &HUNT; }
+                        if (EN.state != E_DEAD && EN.type == 10 && ENEMY.wsec_i >= 0) fire_char_emit(&ENEMY, ENEMY.wsec_i, 0, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off); else if (EN.state != E_DEAD && EN.type == 8 && g_yh8_torch >= 0 && g_yh8_torch < (int)ENEMY.nS) fire_char_emit(&ENEMY, g_yh8_torch, 1, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off);      /* sabre_torch: its flame */ else if (EN.state != E_DEAD && EN.type == 9) { for (uint32_t si = 0; si < ENEMY.nS; si++) if (ENEMY.sec[si].flag == 2) { fire_char_emit(&ENEMY, (int)si, 1, EN.p.x, EN.p.y, EN.p.z, EN.face + EN.yaw_off); break; } } CUR = &HUNT; }
             da_draw(&ps1, pv, pl.x, pl.y);      // dream_amyg: the Amygdala on the Dream's roof
-            TR("characters drawn");
+            g_ob_rec = 0; TR("characters drawn");
             panels_draw(&ps1, pv);      // panels_last: drawn after the player and the enemies so the dimming covers them too (depth-tested, so anything in front of a panel stays bright)
             if (g_dark >= 0.01f || g_dream_day > 0.01f) { glDisableVertexAttribArray(0); glDisableVertexAttribArray(1); glUseProgram(0); dark_overlay(); g_dark_done = 1; glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST); glUseProgram(ps1.prog); glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); }      /* dark_lights: dim the world first, then draw flames and glows at full brightness */
             fire_draw(&ps1, pv, fx, fy);                                // flames last: depth-tested against the characters (hidden when behind them, drawn over them when in front)
@@ -19347,14 +20475,14 @@ int main(void) {
         }
         if (!g_dark_done) dark_overlay();
         g_dark_done = 0;
-        if (g_lowfb) { mb_apply(fade_st != 0); lowres_present(); }      /* motion_blur, then lowres_3d: everything above was the 3D scene; from here on it is the HUD at full resolution */
+        if (g_lowfb) { ob_apply(snap_on, alpha_on ? 0.33f : -1.0f); mb_apply(fade_st != 0); lowres_present(); }      /* motion_blur, then lowres_3d: everything above was the 3D scene; from here on it is the HUD at full resolution */
         if (hunter_ok && !flying) {
             float ehpf = -1.0f;
             int fi = lock_idx >= 0 ? lock_idx : last_hit; if (fi < 0 || fi >= NUM_ENEMIES) fi = 0;
             ECUR = &ENS[fi];
             if (en_ok && EN.type != 4 && (EN.state != E_IDLE || lock_idx >= 0) && !(EN.state == E_DEAD && EN.st > 3.0f)) ehpf = (EN.hp > 0.0f ? EN.hp : 0.0f) / EN.hp_max;
-            g_boss_hpf = -1.0f; g_en_name = (en_ok && EN.hostile && !EN.ally) ? (EN.type == 19 ? "EILEEN THE CROW" : (EN.type == 20 ? "HENRYK" : "")) : "";
-            if (en_ok && BS.idx >= 0 && BS.idx < n_en && ENS[BS.idx].type == 4 && BS.fight && !(ENS[BS.idx].state == E_DEAD && ENS[BS.idx].st > 2.0f)) { g_boss_hpf = (ENS[BS.idx].hp > 0.0f ? ENS[BS.idx].hp : 0.0f) / ENS[BS.idx].hp_max; g_boss_name = gh_map() ? "GEHRMAN" : gb_map() ? "GILBERT" : (cb_map() ? (rom_map() ? (moon_map() ? "MOON PRESENCE" : (rl_map() ? "ROM, THE VACUOUS SPIDER" : "AMYGDALA")) : "CLERIC BEAST") : "FATHER GASCOIGNE"); }
+            g_boss_hpf = -1.0f; g_en_name = (en_ok && EN.hostile && !EN.ally) ? (EN.type == 19 ? "Eileen the Crow" : (EN.type == 20 ? "Henryk" : "")) : "";
+            if (en_ok && BS.idx >= 0 && BS.idx < n_en && ENS[BS.idx].type == 4 && BS.fight && !(ENS[BS.idx].state == E_DEAD && ENS[BS.idx].st > 2.0f)) { g_boss_hpf = (ENS[BS.idx].hp > 0.0f ? ENS[BS.idx].hp : 0.0f) / ENS[BS.idx].hp_max; { static const char *last_ = NULL; static int lidx_ = -1; static char lmap_[40]; if (ENS[BS.idx].state != E_DEAD || !last_ || lidx_ != BS.idx || strcmp(lmap_, cur_map)) { last_ = gh_map() ? "Gehrman" : gb_map() ? "Gilbert" : (cb_map() ? (rom_map() ? (moon_map() ? "Moon Presence" : (rl_map() ? "Rom, the Vacuous Spider" : "Amygdala")) : "Cleric Beast") : "Father Gascoigne"); if (ENS[BS.idx].state != E_DEAD) { lidx_ = BS.idx; snprintf(lmap_, sizeof lmap_, "%s", cur_map); } } g_boss_name = last_; }      /* boss_names_mc: written as the game writes them, in the dialogue font; boss_name_keep: the name is fixed while the boss is alive and kept through his death (Gehrman and the Amygdala are built on Gascoigne and the Cleric Beast: once dead, the checks that pick their names no longer hold, and the bar showed the boss they are made from) */ }
             float lsx = -1.0f, lsy = -1.0f;
             if (locked) {                                   // project the enemy's chest to the screen
                 float viewM[16], pv[16];
@@ -19366,7 +20494,7 @@ int main(void) {
             }
             GIF("before_hud");
             draw_hud(hp / HP_MAX, stam / STAM_MAX, dt, vials, bullets, g_echoes, ehpf, en_ok ? EN.dmg_sum : 0, lsx, lsy);
-        } else if (flying && (g_inv_open || g_pe_on || g_te_on)) draw_hud(hp / HP_MAX, stam / STAM_MAX, dt, vials, bullets, g_echoes, -1.0f, 0, -1.0f, -1.0f);      // free cam: the System menu still has to show
+        } else if (flying && (g_inv_open || g_pe_on || g_te_on || g_oe_on || g_ep_on)) draw_hud(hp / HP_MAX, stam / STAM_MAX, dt, vials, bullets, g_echoes, -1.0f, 0, -1.0f, -1.0f);      // free cam: the System menu still has to show
         if (fade_a > 0.0f) draw_fade(fade_a);
         if (dead_t >= 0.0f || dead_back > 0.0f) draw_death(dead_t, dead_t >= 0.0f ? 0.0f : dead_back);
         { uint64_t t2_ = sceKernelGetProcessTimeWide(); g_prof[2] += (double)(t2_ - prof_t1);
