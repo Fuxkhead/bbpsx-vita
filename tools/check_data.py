@@ -4,7 +4,12 @@ Usage: python3 check_data.py ~/bbpsx-vita/main.c /run/media/deck/USD00/Data/bbps
 Only the binary data, sound clips, level files and credits are checked: the .txt tuning/settings files are optional."""
 import re, sys, os
 src, root = sys.argv[1], sys.argv[2]
-s = open(src, errors='ignore').read()
+def read_source(path):
+    """main.c with the parts it includes (#include "dir/file.c") put in place."""
+    base = os.path.dirname(os.path.abspath(path))
+    text = open(path, errors='ignore').read()
+    return re.sub(r'^#include "([^"]+\.c)"$', lambda m: open(os.path.join(base, m.group(1)), errors='ignore').read(), text, flags=re.M)
+s = read_source(src)
 OPT = re.compile(r'(save|lastpos|ladders|mstate|echo|volume|crt|light|dark|fog|res3d|stick|config|panels_|texswap_|extra_|maplog|skip|dbg|debug|dream_sky|\.log|slot)', re.I)
 static = sorted(set(re.findall(r'"ux0:data/bbpsx/([A-Za-z0-9_./\-]+\.[a-z0-9]+)"', s)))
 # sound clips: SND_NAMES -> snd/<name>_1.wav

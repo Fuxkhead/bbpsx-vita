@@ -14,12 +14,12 @@ from the game's files, so keep it for your own use unless you have permission to
 
 1. Install VitaSDK + vitaGL + vitashark, Python 3 (`pillow numpy`), `ffmpeg`.
 2. Export the game with FModel into `~/bbpsx-vita/assets/` (see section 1).
-3. Copy `src/*` to `~/bbpsx-vita/`, `tools/*` to `~/bbpsx-vita/assets/tools/`.
+3. Copy `src/*` (with its folders: `cp -r`) to `~/bbpsx-vita/`, `tools/*` to `~/bbpsx-vita/assets/tools/`.
 4. Build the program: `cd ~/bbpsx-vita && mkdir build && cd build && cmake .. && make`, then `bash ../assets/tools/make_vpk.sh`.
 5. Build the data folder (section 4), check it with `check_data.py`, copy it to `ux0:data/bbpsx/` on the Vita.
 6. Install the VPK, make sure `libshacccg.suprx` is in `ur0:/data/`, play.
 
-If the build stops with `vita-elf-create: Cannot allocate N bytes for SCE data ... segment 1 overlaps`, raise `#define BB_PAD` near the top of `main.c`.
+If the build stops with `vita-elf-create: Cannot allocate N bytes for SCE data ... segment 1 overlaps`, raise `#define BB_PAD` near the top of `core/state.c`.
 
 ## 1. What you need
 
@@ -40,6 +40,7 @@ Everything assumes the project lives in `~/bbpsx-vita` (scripts `cd` there):
 ```
 ~/bbpsx-vita/
   main.c collision.h ps1shader.h mipgen.h CMakeLists.txt      <- all from src/
+  core/ world/ gameplay/ actors/ bosses/ combat/ fx/ render/ ui/ audio/ save/ cutscenes/ editors/ tables/   <- the parts of the game, also from src/
   sce_sys/                                                    <- icon0.png, pic0.png, livearea/... (optional: your own art; the VPK builds without it)
   assets/                                                     <- your FModel export (Maps/, Char/, BP/, UI/, Cine/ ...)
   assets/tools/                                               <- everything from tools/
@@ -50,13 +51,17 @@ Everything assumes the project lives in `~/bbpsx-vita` (scripts `cd` there):
 
 ```
 mkdir -p ~/bbpsx-vita/assets/tools
-cp src/* ~/bbpsx-vita/
+cp -r src/* ~/bbpsx-vita/
 cp tools/* ~/bbpsx-vita/assets/tools/
 cd ~/bbpsx-vita && mkdir -p build && cd build
 cmake .. && make                              # produces eboot.bin and param.sfo
 bash ~/bbpsx-vita/assets/tools/make_vpk.sh    # -> ~/Downloads/bbpsx.vpk
 ```
 Install the VPK on the Vita (VitaShell). The data folder (step 4) goes to `ux0:data/bbpsx/` (the program only reads that path).
+
+### How the source is organised
+
+The game is one translation unit: `main.c` includes every part (`#include "world/level.c"` ...) in an order that matters, because a part can only use what the parts above it define. CMake therefore compiles `main.c` alone. Each part starts with a line saying what it holds; `tables/` is generated or baked data.
 
 ## 4. Build the data folder
 
@@ -125,7 +130,7 @@ Voice clips for Gehrman (`gh_l1_1.wav` ... `gh_l5_1.wav`), Eileen's laugh (`e_la
 ### 4e. Settings and tuning
 
 Copy `data/*` into the data folder: `config.txt` (`resolution = halfhud`), `links.txt`, `interior.txt`, `credits.txt`, `levers/`, `poison/`, `item_descriptions.txt`, `npc_dialogue.txt` (reference text), `volumes_all.zip` (unzip it).
-Panel and texture-swap fixes for every map are baked into `main.c`; to bake new ones use `embed_map_defaults.py main.c <folder holding your panels_*.txt / texswap_*.txt>`.
+Panel and texture-swap fixes for every map are baked into `tables/map_defaults.c`; to bake new ones use `embed_map_defaults.py main.c <folder holding your panels_*.txt / texswap_*.txt>`.
 
 ### 4f. Check you have everything
 
@@ -148,13 +153,13 @@ To hand the data to other people, `make_release_data.sh SRC DEST` copies a worki
 * `hunter.bin`: `make_hunter.sh` was reconstructed from the author's finished file (the original command was not saved). It reproduces the same textures, hat, 101 animations and index count. Known differences: the body texture comes out 128x128 from the game files (the author's copy was 256x256, edited by hand), and the vertex count is 1126 instead of 1246. Weapon and pistol placement use the converter's defaults, so check them in game. `inspect_bin.py` prints a built file's header and writes its animation names to a text file so two builds can be diffed.
 * The kart race was removed from the game; its scripts are left out.
 * `src/CMakeLists.txt` is the author's working file (VitaSDK + vitaGL + vitashark). If your VitaSDK names a library differently, change the `target_link_libraries` list.
-* The format of every `.bin` file is described in the header of the script that makes it, and each loader is in `main.c` (search the file name).
+* The format of every `.bin` file is described in the header of the script that makes it, and each loader is in the source (search the file name, for example `grep -rn hunter.bin src`).
 
 ## Messenger hats (insight shop)
 `tools/make_messenger.sh` now also packs five hats (Hunter's, Rumpled, Top, Steepled, Doll) into `messenger.bin`. The second messenger sells them for insight; the chosen hat is worn by every messenger. If a hat sits wrong, rebuild with `MHZ=<cm up> MHS=<size> MHX= MHY= ./make_messenger.sh` (default size 0.6).
 
 ## Opening cutscene (new game and new game plus)
-`tools/make_intro.sh` builds `granter.bin`, `gi_chair.bin` and `snd/mus_gi1.wav` (Part 1 of the opening, Seq_GameIntroP1: the Contract Granter). Copy them to `ux0:data/bbpsx/` (the wav to `snd/`). START / X / O skips it; `intro_test.txt` plays it at every start, `nointro.txt` turns it off. The camera path is baked into `main.c` (made by `tools/gen_intro_cam.py`). Part 2 is not in yet.
+`tools/make_intro.sh` builds `granter.bin`, `gi_chair.bin` and `snd/mus_gi1.wav` (Part 1 of the opening, Seq_GameIntroP1: the Contract Granter). Copy them to `ux0:data/bbpsx/` (the wav to `snd/`). START / X / O skips it; `intro_test.txt` plays it at every start, `nointro.txt` turns it off. The camera path is baked into `cutscenes/opening.c` (made by `tools/gen_intro_cam.py`). Part 2 is not in yet.
 ## License
 
 The code in this repository (the C source, the map tools and the build scripts) is under the MIT License: see LICENSE.

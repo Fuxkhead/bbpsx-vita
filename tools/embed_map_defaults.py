@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Bake your in-game edits into main.c, so they are part of the game (a file of the same name on the card still wins).
+"""Bake your in-game edits into the source (tables/map_defaults.c), so they are part of the game (a file of the same name on the card still wins).
 
 Usage: python3 embed_map_defaults.py main.c DIR [DIR ...]
        python3 embed_map_defaults.py --check main.c DIR     (only compares the files with what is built in; writes nothing)
+  main.c = the game's main.c; the tables themselves are in tables/map_defaults.c next to it (that file can be given too)
   DIR = folders holding any of these (copied off the card, ux0:data/bbpsx/):
     panels_<map>.txt    (PANEL EDITOR)
     texswap_<map>.txt   (TEXTURE EDITOR)
@@ -18,8 +19,10 @@ CHECK = len(sys.argv) > 1 and sys.argv[1] == '--check'
 args = sys.argv[2:] if CHECK else sys.argv[1:]
 if len(args) < 2: print(__doc__); sys.exit(1)
 src, dirs = args[0], args[1:]
-s = open(src).read()
 A, B = '// BEGIN MAP DEFAULTS', '// END MAP DEFAULTS'
+s = open(src).read()
+if A not in s:
+    src = os.path.join(os.path.dirname(os.path.abspath(src)), 'tables', 'map_defaults.c'); s = open(src).read()
 a = s.index(A); b = s.index(B) + len(B); block = s[a:b]
 
 def unc(lit):
